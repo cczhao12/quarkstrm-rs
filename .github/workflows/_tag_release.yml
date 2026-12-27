@@ -1,4 +1,0 @@
-name: disabled-tag-helper
-
-on:
-  workflow_dispatch:
