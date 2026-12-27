@@ -15,57 +15,53 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Snapshot workflow runs, failed logs and release info
+      - name: Snapshot runs and download failed job logs safely
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import json, os, subprocess, urllib.error, urllib.request
+          import json, os, subprocess, urllib.error, urllib.parse, urllib.request
           TOKEN = os.environ['GH_TOKEN']
           API = 'https://api.github.com/repos/cczhao12/quarkstrm-rs'
           H = {'Authorization': f'Bearer {TOKEN}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'status-agent'}
 
+          class SafeRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None and urllib.parse.urlparse(newurl).netloc != 'api.github.com':
+                      new_req.headers.pop('Authorization', None)
+                      new_req.unredirected_hdrs.pop('Authorization', None)
+                  return new_req
+          opener = urllib.request.build_opener(SafeRedirect())
+
           def get(url, raw=False):
               try:
-                  with urllib.request.urlopen(urllib.request.Request(url, headers=H), timeout=30) as r:
+                  with opener.open(urllib.request.Request(url, headers=H), timeout=40) as r:
                       b = r.read()
                       return r.status, (b if raw else (json.loads(b) if b else None))
               except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode(errors='replace')
+                  return e.code, e.read().decode(errors='replace')[:500]
 
           out = {}
-          _, data = get(API + '/actions/runs?per_page=20')
+          _, data = get(API + '/actions/runs?per_page=30')
           runs = (data or {}).get('workflow_runs', [])
           out['runs_summary'] = [{k: r.get(k) for k in ('id','name','event','head_branch','status','conclusion','html_url','created_at')} for r in runs]
 
-          detail_targets = []
-          for r in runs:
-              if (r['event'] == 'workflow_dispatch' and r['head_branch'] == 'v0.1.35') or r['name'] == 'release-trigger-once':
-                  detail_targets.append(r)
           out['details'] = []
-          for r in detail_targets[:4]:
-              _, jd = get(f"{API}/actions/runs/{r['id']}/jobs?per_page=30")
-              entry = {'run_id': r['id'], 'name': r['name'], 'conclusion': r['conclusion'], 'jobs': []}
-              for j in (jd or {}).get('jobs', []):
-                  jinfo = {'name': j['name'], 'status': j['status'], 'conclusion': j['conclusion'], 'id': j['id'],
-                           'failed_steps': [s['name'] for s in (j.get('steps') or []) if s.get('conclusion') == 'failure'],
-                           'current_steps': [s['name'] for s in (j.get('steps') or []) if s.get('status') == 'in_progress']}
-                  if j['conclusion'] == 'failure':
-                      st, lg = get(f"{API}/actions/jobs/{j['id']}/logs", raw=True)
-                      if st == 200 and isinstance(lg, bytes):
-                          jinfo['log_tail'] = lg.decode(errors='replace')[-7000:]
-                      else:
-                          jinfo['log_tail'] = f'logs_http={st} body={str(lg)[:300]}'
-                  entry['jobs'].append(jinfo)
-              out['details'].append(entry)
-
-          st, rel = get(API + '/releases/tags/v0.1.35')
-          out['release_status'] = st
-          if st == 200:
-              out['release'] = {'tag_name': rel.get('tag_name'), 'url': rel.get('html_url'), 'assets': [a['name'] for a in rel.get('assets', [])]}
+          for r in runs:
+              if r['name'] in ('release-trigger-once', 'build') and (r['name'] == 'release-trigger-once' or r['event'] == 'workflow_dispatch'):
+                  _, jd = get(f"{API}/actions/runs/{r['id']}/jobs?per_page=30")
+                  entry = {'run_id': r['id'], 'name': r['name'], 'event': r['event'], 'branch': r['head_branch'], 'conclusion': r['conclusion'], 'status': r['status'], 'jobs': []}
+                  for j in (jd or {}).get('jobs', []):
+                      jinfo = {'name': j['name'], 'status': j['status'], 'conclusion': j['conclusion'], 'failed_steps': [s['name'] for s in (j.get('steps') or []) if s.get('conclusion') == 'failure']}
+                      if j['conclusion'] == 'failure':
+                          st, lg = get(f"{API}/actions/jobs/{j['id']}/logs", raw=True)
+                          jinfo['log_tail'] = lg.decode(errors='replace')[-9000:] if (st == 200 and isinstance(lg, bytes)) else f'http={st} {str(lg)[:300]}'
+                      entry['jobs'].append(jinfo)
+                  out['details'].append(entry)
 
           subprocess.run('git config user.name "github-actions[bot]" && git config user.email "github-actions[bot]@users.noreply.github.com"', shell=True, check=True)
           subprocess.run('git checkout -B ci-status', shell=True, check=True)
           open('TAG_STATUS.json', 'w').write(json.dumps(out, ensure_ascii=False, indent=2))
-          subprocess.run('git add TAG_STATUS.json && git commit -m "ci: status snapshot" && git push -f origin ci-status', shell=True, check=True)
+          subprocess.run('git add TAG_STATUS.json && git commit -m "ci: expanded status snapshot" && git push -f origin ci-status', shell=True, check=True)
           PY
