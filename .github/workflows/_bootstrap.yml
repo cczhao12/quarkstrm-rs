@@ -1,4 +1,0 @@
-name: bootstrap-unpack
-
-on:
-  workflow_dispatch:
