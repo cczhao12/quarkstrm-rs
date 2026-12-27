@@ -24,13 +24,30 @@ jobs:
           SRC_URL: "https://aka.doubaocdn.com/s/xjKU3xtVsY"
           EXPECTED_SHA256: "518329630f17e3ec3f6a886f83d65f531e4e708bec3e0faab8750f88700020fd"
         run: |
-          set -euo pipefail
-          curl -fL --retry 3 --connect-timeout 20 "$SRC_URL" -o /tmp/quarkstrm-rs-src.tar.gz
-          echo "$EXPECTED_SHA256  /tmp/quarkstrm-rs-src.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/quarkstrm-rs-src.tar.gz
-          rm -f .github/workflows/_bootstrap.yml .bootstrap-trigger
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "feat: Rust rewrite of QuarkStrm with aligned behavior and release gates [bootstrap]"
-          git push origin HEAD:main
+          LOG=/tmp/bootstrap.log
+          : > "$LOG"
+          if {
+            set -euxo pipefail
+            curl -sS -fL --retry 2 --connect-timeout 20 -w '\nHTTP=%{http_code} FINAL=%{url_effective} SIZE=%{size_download}\n' "$SRC_URL" -o /tmp/quarkstrm-rs-src.tar.gz
+            ls -la /tmp/quarkstrm-rs-src.tar.gz
+            file /tmp/quarkstrm-rs-src.tar.gz || true
+            sha256sum /tmp/quarkstrm-rs-src.tar.gz
+            echo "$EXPECTED_SHA256  /tmp/quarkstrm-rs-src.tar.gz" | sha256sum -c -
+            tar -xzf /tmp/quarkstrm-rs-src.tar.gz
+            rm -f .github/workflows/_bootstrap.yml .bootstrap-trigger BOOTSTRAP_ERROR.log
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "feat: Rust rewrite of QuarkStrm with aligned behavior and release gates [bootstrap]"
+            git push origin HEAD:main
+          } > "$LOG" 2>&1; then
+            exit 0
+          else
+            cp "$LOG" BOOTSTRAP_ERROR.log
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add BOOTSTRAP_ERROR.log
+            git commit -m "debug: record bootstrap failure log"
+            git push origin HEAD:main || true
+            exit 1
+          fi
