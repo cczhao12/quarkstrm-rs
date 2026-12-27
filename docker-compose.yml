@@ -1,0 +1,15 @@
+# 飞牛 NAS / 任意 Docker 主机：docker compose up -d
+# 首次启动后访问 http://NAS_IP:28090，并在界面里把「基础地址」设为 http://NAS_IP:28090
+services:
+  quarkstrm:
+    image: ghcr.io/cczhao12/quarkstrm-rs:latest
+    container_name: quarkstrm-rs
+    user: "0:0"
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./data:/app/data
+      - /vol1/1000/media/quarkstrm:/app/strm
+    environment:
+      TZ: Asia/Shanghai
+      QSTRM_PORT: "28090"

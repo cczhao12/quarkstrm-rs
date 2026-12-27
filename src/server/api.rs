@@ -1,0 +1,1229 @@
+use super::{AppState, err_json, json_response, quark_err, query_map};
+use crate::quark::QuarkError;
+use crate::rename;
+use crate::store::{Library, RenameBatch, RenameItem, ScanSummary, TrailItem, now_ms, random_hex};
+use crate::strm;
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Method, Request},
+    response::Response,
+};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub async fn dispatch(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().trim_end_matches('/').to_string();
+    let seg: Vec<&str> = path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (method.clone(), seg.as_slice()) {
+        (Method::GET, ["api", "status"]) => {
+            json_response(200, &json!({"ok":true,"version":state.opt.version}))
+        }
+        (Method::GET, ["api", "config"]) => json_response(200, &build_config(&state)),
+        (Method::PUT, ["api", "config"]) => put_config(&state, req).await,
+        (Method::GET, ["api", "account"]) => get_account(&state).await,
+        (Method::POST, ["api", "account", "cookie"]) => save_cookie(&state, req).await,
+        (Method::POST, ["api", "account", "qr"]) => qr_new(&state).await,
+        (Method::GET, ["api", "account", "qr", "poll"]) => {
+            let q = query_map(&req);
+            qr_poll(&state, q.get("token").map(String::as_str).unwrap_or("")).await
+        }
+        (Method::GET, ["api", "files"]) => files(&state, &query_map(&req)).await,
+        (Method::POST, ["api", "files", "rename"]) => file_rename(&state, req).await,
+        (Method::POST, ["api", "files", "delete"]) => files_delete(&state, req).await,
+        (Method::POST, ["api", "libraries"]) => add_library(&state, req).await,
+        (Method::POST, ["api", "libraries", "reorder"]) => reorder_libraries(&state, req).await,
+        (Method::PUT, ["api", "libraries", id]) if *id != "reorder" => {
+            update_library(&state, id, req).await
+        }
+        (Method::DELETE, ["api", "libraries", id]) => delete_library(&state, id),
+        (Method::POST, ["api", "libraries", id, "scan"]) => scan_library(&state, id, req).await,
+        (Method::POST, ["api", "scan"]) => scan_all(&state, req).await,
+        (Method::GET, ["api", "stream-url"]) => stream_url(&state, &query_map(&req), &req),
+        (Method::POST, ["api", "rename", "preview"]) => rename_preview(&state, req).await,
+        (Method::POST, ["api", "rename", "apply"]) => rename_apply(&state, req).await,
+        (Method::GET, ["api", "rename", "history"]) => rename_history(&state),
+        (Method::POST, ["api", "rename", "history", "clear"]) => clear_renames(&state),
+        (Method::POST, ["api", "rename", "undo"]) => rename_undo(&state, req).await,
+        (Method::POST, ["api", "plays", "clear"]) => clear_plays(&state),
+        _ if seg.first() == Some(&"api") && seg.get(1) == Some(&"scrape") => {
+            super::scrape_jobs::dispatch(&state, &seg[2..], method, req).await
+        }
+        _ => err_json(404, "接口不存在"),
+    }
+}
+
+pub fn build_config(state: &AppState) -> Value {
+    let cfg = state.st.config();
+    let strm_count: usize = cfg
+        .libraries
+        .iter()
+        .map(|l| state.st.manifest(&l.id).len())
+        .sum();
+    let plays = state.st.plays();
+    let briefs: Vec<Value> = state.st.renames().into_iter().take(8).map(|b| {
+        let ok = b.items.iter().filter(|i| i.ok).count();
+        json!({"id":b.id,"at":b.at,"folder_path":b.folder_path,"series":b.series,"ok":ok,"failed":b.items.len().saturating_sub(ok),"undone":b.undone})
+    }).collect();
+    json!({
+        "version": state.opt.version,
+        "public_base_url": cfg.public_base_url,
+        "play_mode": if cfg.play_mode.is_empty() { "proxy" } else { &cfg.play_mode },
+        "scan_interval_min": cfg.scan_interval_min,
+        "libraries": cfg.libraries,
+        "strm_dir": state.st.strm_dir(),
+        "data_dir": state.st.data_dir(),
+        "cookie_set": !state.quark().cookie().trim().is_empty(),
+        "account": cfg.account,
+        "strm_count": strm_count,
+        "syncing": state.syncing.load(std::sync::atomic::Ordering::Relaxed),
+        "recent_plays": plays,
+        "recent_renames": briefs,
+        "scrape_enabled": cfg.scrape_enabled,
+        "scrape_key_set": !cfg.scrape_api_key.trim().is_empty(),
+        "scrape_proxy": cfg.scrape_proxy,
+        "jellyfin_url": cfg.jellyfin_url,
+        "jellyfin_key_set": !cfg.jellyfin_api_key.trim().is_empty(),
+        "jellyfin_notify": cfg.jellyfin_notify,
+    })
+}
+
+async fn put_config(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let body: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !body.is_object() {
+        return err_json(400, "请求内容格式不正确");
+    }
+    let mut next = state.st.config();
+    let mut new_strm_dir: Option<String> = None;
+    if let Some(v) = body.get("public_base_url").and_then(Value::as_str) {
+        let b = v.trim().trim_end_matches('/');
+        if !b.is_empty() {
+            match url::Url::parse(b) {
+                Ok(u)
+                    if (u.scheme() == "http" || u.scheme() == "https")
+                        && u.host_str().is_some() => {}
+                _ => return err_json(400, "基础地址格式不正确，应类似 http://192.168.1.10:28090"),
+            }
+        }
+        next.public_base_url = b.into();
+    }
+    if let Some(v) = body.get("play_mode").and_then(Value::as_str) {
+        let m = if v.is_empty() { "proxy" } else { v };
+        if m != "proxy" && m != "redirect" {
+            return err_json(
+                400,
+                "播放方式只能是 proxy（服务端代理）或 redirect（302 直连）",
+            );
+        }
+        next.play_mode = m.into();
+    }
+    if let Some(n) = body.get("scan_interval_min").and_then(Value::as_i64) {
+        if !(0..=1440).contains(&n) {
+            return err_json(400, "自动生成间隔需在 0~1440 分钟之间");
+        }
+        next.scan_interval_min = n;
+    }
+    if let Some(v) = body.get("strm_dir").and_then(Value::as_str) {
+        new_strm_dir = Some(v.trim().to_string());
+    }
+    if let Some(b) = body.get("scrape_enabled").and_then(Value::as_bool) {
+        next.scrape_enabled = b;
+    }
+    if let Some(s) = body.get("scrape_api_key").and_then(Value::as_str) {
+        if !s.trim().is_empty() {
+            next.scrape_api_key = s.trim().into();
+        }
+    }
+    if let Some(s) = body.get("scrape_proxy").and_then(Value::as_str) {
+        let p = s.trim();
+        if !p.is_empty() {
+            if let Err(e) = validate_proxy(p) {
+                return err_json(400, e);
+            }
+        }
+        next.scrape_proxy = p.into();
+    }
+    if body
+        .get("scrape_clear_key")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        next.scrape_api_key.clear();
+    }
+    if let Some(s) = body.get("jellyfin_url").and_then(Value::as_str) {
+        let u = s.trim().trim_end_matches('/');
+        if !u.is_empty() && !valid_http_url(u) {
+            return err_json(400, "Jellyfin 地址格式不正确");
+        }
+        next.jellyfin_url = u.into();
+    }
+    if let Some(s) = body.get("jellyfin_api_key").and_then(Value::as_str) {
+        if !s.trim().is_empty() {
+            next.jellyfin_api_key = s.trim().into();
+        }
+    }
+    if let Some(b) = body.get("jellyfin_notify").and_then(Value::as_bool) {
+        if b && (next.jellyfin_url.is_empty() || next.jellyfin_api_key.is_empty()) {
+            return err_json(400, "开启 Jellyfin 扫盘通知前请填写地址和 API Key");
+        }
+        next.jellyfin_notify = b;
+    }
+    if body
+        .get("jellyfin_clear_key")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        next.jellyfin_api_key.clear();
+        if !next.jellyfin_api_key.is_empty() {}
+    }
+    if let Some(d) = new_strm_dir {
+        if let Err(e) = state.st.set_strm_dir(&d) {
+            return err_json(400, e.to_string());
+        }
+    }
+    if let Err(e) = state.st.update(|c| {
+        let keep_dir = c.strm_dir.clone();
+        *c = next.clone();
+        c.strm_dir = keep_dir;
+        Ok(())
+    }) {
+        return err_json(500, e.to_string());
+    }
+    json_response(200, &build_config(state))
+}
+
+fn valid_http_url(s: &str) -> bool {
+    url::Url::parse(s)
+        .ok()
+        .is_some_and(|u| (u.scheme() == "http" || u.scheme() == "https") && u.host_str().is_some())
+}
+pub fn validate_proxy(p: &str) -> Result<(), String> {
+    let u = url::Url::parse(p).map_err(|_| "代理地址格式不正确，应类似 http://192.168.6.4:7890")?;
+    if u.host_str().is_none() {
+        return Err("代理地址格式不正确，应类似 http://192.168.6.4:7890".into());
+    }
+    match u.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => Ok(()),
+        _ => Err("代理仅支持 http://、https:// 或 socks5:// 地址".into()),
+    }
+}
+
+async fn get_account(state: &Arc<AppState>) -> Response {
+    match state.quark().account().await {
+        Ok(a) => {
+            let info = crate::store::AccountInfo {
+                nickname: a.nickname.clone(),
+                avatar: a.avatar.clone(),
+                ok: true,
+                error: String::new(),
+                checked_at: now_ms(),
+            };
+            let _ = state.st.update(|c| {
+                c.account = Some(info.clone());
+                Ok(())
+            });
+            json_response(200, &json!({"ok":true,"account":info}))
+        }
+        Err(e) => {
+            let info = crate::store::AccountInfo {
+                ok: false,
+                error: e.short_message(),
+                checked_at: now_ms(),
+                ..Default::default()
+            };
+            let _ = state.st.update(|c| {
+                c.account = Some(info.clone());
+                Ok(())
+            });
+            json_response(200, &json!({"ok":false,"error":e.short_message()}))
+        }
+    }
+}
+
+async fn save_cookie(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let in_v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let cookie = in_v.get("cookie").and_then(Value::as_str).unwrap_or("");
+    match state.save_cookie(cookie).await {
+        Ok(acc) => json_response(
+            200,
+            &json!({"ok":true,"account":{"nickname":acc.nickname,"avatar":acc.avatar}}),
+        ),
+        Err(msg) => err_json(400, msg),
+    }
+}
+async fn qr_new(state: &Arc<AppState>) -> Response {
+    match state.quark().qr_new().await {
+        Ok(c) => json_response(200, &c),
+        Err(e) => err_json(502, format!("获取二维码失败: {e}")),
+    }
+}
+async fn qr_poll(state: &Arc<AppState>, token: &str) -> Response {
+    if token.is_empty() {
+        return err_json(400, "缺少 token");
+    }
+    match state.quark().qr_poll(token).await {
+        Ok(res) => {
+            if res.status == "ok" {
+                let q = state.quark();
+                if let Ok(enc) = state.st.encrypt(&q.cookie()) {
+                    let _ = state.st.update(|c| {
+                        c.cookie_enc = enc;
+                        Ok(())
+                    });
+                }
+                if let Some(acc) = &res.account {
+                    let ai = crate::store::AccountInfo {
+                        nickname: acc.nickname.clone(),
+                        avatar: acc.avatar.clone(),
+                        ok: true,
+                        checked_at: now_ms(),
+                        ..Default::default()
+                    };
+                    let _ = state.st.update(|c| {
+                        c.account = Some(ai);
+                        Ok(())
+                    });
+                }
+            }
+            json_response(200, &res)
+        }
+        Err(e) => err_json(502, format!("查询扫码状态失败: {e}")),
+    }
+}
+
+#[derive(serde::Serialize, Clone)]
+struct FileEntry {
+    fid: String,
+    name: String,
+    size: i64,
+    dir: bool,
+    is_video: bool,
+    updated_at: i64,
+}
+async fn files(state: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
+    let fid = q
+        .get("fid")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "0".into());
+    let files = match state.quark().list(&fid).await {
+        Ok(f) => f,
+        Err(e) => return quark_err(&e),
+    };
+    let mut entries: Vec<FileEntry> = files
+        .into_iter()
+        .map(|f| {
+            let d = !f.file;
+            FileEntry {
+                fid: f.fid,
+                is_video: !d && rename::is_video(&f.file_name),
+                dir: d,
+                name: f.file_name,
+                size: f.size,
+                updated_at: f.updated_at,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.dir
+            .cmp(&a.dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let level2 = if q.get("probe").map(String::as_str) == Some("0") {
+        false
+    } else {
+        is_level2(state, &entries).await
+    };
+    json_response(200, &json!({"fid":fid,"entries":entries,"level2":level2}))
+}
+async fn is_level2(state: &Arc<AppState>, entries: &[FileEntry]) -> bool {
+    if entries.iter().any(|e| !e.dir && e.is_video) || !entries.iter().any(|e| e.dir) {
+        return false;
+    }
+    let mut probed = 0;
+    for e in entries.iter().filter(|e| e.dir) {
+        let cached = state.probes.lock().unwrap().get(&e.fid).and_then(|p| {
+            if p.at.elapsed() < Duration::from_secs(300) {
+                Some(p.has_video)
+            } else {
+                None
+            }
+        });
+        let has = if let Some(h) = cached {
+            h
+        } else {
+            if probed >= 12 {
+                break;
+            }
+            probed += 1;
+            let has = state
+                .quark()
+                .list(&e.fid)
+                .await
+                .map(|fs| fs.iter().any(|f| f.file && rename::is_video(&f.file_name)))
+                .unwrap_or(false);
+            state.probes.lock().unwrap().insert(
+                e.fid.clone(),
+                super::ProbeEntry {
+                    has_video: has,
+                    at: Instant::now(),
+                },
+            );
+            has
+        };
+        if has {
+            return true;
+        }
+    }
+    false
+}
+
+async fn file_rename(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let fid = v.get("fid").and_then(Value::as_str).unwrap_or("").trim();
+    let old = v
+        .get("old_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let new = v
+        .get("new_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let is_dir = v.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
+    if fid.is_empty() {
+        return err_json(400, "缺少 fid");
+    }
+    if let Err(e) = validate_cloud_name(new) {
+        return err_json(400, e);
+    }
+    if new == old {
+        return json_response(200, &json!({"ok":true,"new_name":new}));
+    }
+    if !is_dir && rename::is_video(old) && !rename::is_video(new) {
+        return err_json(
+            400,
+            "请保留视频扩展名（如 .mp4 / .mkv），否则媒体库无法识别",
+        );
+    }
+    match state.quark().rename(fid, new).await {
+        Ok(()) => json_response(200, &json!({"ok":true,"new_name":new})),
+        Err(e) => quark_err(&e),
+    }
+}
+fn validate_cloud_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("名称不能为空".into());
+    }
+    if name == "." || name == ".." {
+        return Err("名称不合法".into());
+    }
+    if name.chars().count() > 200 {
+        return Err("名称过长".into());
+    }
+    if name
+        .chars()
+        .any(|c| (c as u32) < 32 || c == '/' || c == '\\')
+    {
+        return Err("名称不能包含斜杠或控制字符".into());
+    }
+    Ok(())
+}
+async fn files_delete(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let fids: Vec<String> = v
+        .get("fids")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if fids.is_empty() {
+        return err_json(400, "缺少要删除的文件 fid");
+    }
+    match state.quark().delete(&fids).await {
+        Ok(()) => json_response(200, &json!({"ok":true,"count":fids.len()})),
+        Err(e) => quark_err(&e),
+    }
+}
+
+fn path_base(p: &str) -> String {
+    p.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+fn clean_path(p: &str) -> String {
+    let norm = p.replace('\\', "/");
+    let parts: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    format!("/{}", parts.join("/"))
+}
+fn sanitize_subdir(name: &str) -> String {
+    let t = name.trim();
+    if t.is_empty() || t == "/" || t == "." || t == ".." {
+        return String::new();
+    }
+    strm::sanitize_segment(t)
+        .trim_end_matches(".strm")
+        .to_string()
+}
+fn unique_subdir(libs: &[Library], sub: &str, self_id: &str) -> String {
+    let exists = |s: &str| {
+        libs.iter()
+            .any(|l| l.id != self_id && l.local_subdir.eq_ignore_ascii_case(s))
+    };
+    if !exists(sub) {
+        return sub.into();
+    }
+    for i in 2..1000 {
+        let c = format!("{sub}-{i}");
+        if !exists(&c) {
+            return c;
+        }
+    }
+    format!("{sub}-{}", random_hex(2))
+}
+
+async fn add_library(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let fid = v.get("fid").and_then(Value::as_str).unwrap_or("").trim();
+    if fid.is_empty() {
+        return err_json(400, "缺少文件夹 fid");
+    }
+    let p = clean_path(v.get("path").and_then(Value::as_str).unwrap_or(""));
+    let mut name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        name = path_base(&p);
+    }
+    if name.is_empty() || name == "/" {
+        name = "媒体库".into();
+    }
+    let mut sub = sanitize_subdir(&path_base(&p));
+    if sub.is_empty() {
+        sub = sanitize_subdir(&name);
+    }
+    if sub.is_empty() {
+        sub = "library".into();
+    }
+    let raw_trail = v
+        .get("trail")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut trail: Vec<TrailItem> = raw_trail
+        .iter()
+        .take(16)
+        .filter_map(|t| {
+            let f = t.get("fid")?.as_str()?.trim();
+            let n = t.get("name")?.as_str()?.trim();
+            if f.is_empty() || n.is_empty() {
+                None
+            } else {
+                Some(TrailItem {
+                    fid: f.into(),
+                    name: n.into(),
+                })
+            }
+        })
+        .collect();
+    if trail.last().map(|t| t.fid.as_str()) != Some(fid) {
+        trail.clear();
+    }
+    let mut created = Library::default();
+    let mut exists = false;
+    let res = state.st.update(|c| {
+        if c.libraries.iter().any(|l| l.remote_fid == fid) {
+            exists = true;
+            return Ok(());
+        }
+        sub = unique_subdir(&c.libraries, &sub, "");
+        created = Library {
+            id: random_hex(4),
+            name,
+            remote_fid: fid.into(),
+            remote_path: p,
+            trail,
+            local_subdir: sub.clone(),
+            enabled: true,
+            file_count: 0,
+            last_scan: None,
+        };
+        c.libraries.push(created.clone());
+        Ok(())
+    });
+    if let Err(e) = res {
+        return err_json(500, e.to_string());
+    }
+    if exists {
+        return err_json(409, "该文件夹已经是媒体库");
+    }
+    json_response(201, &created)
+}
+
+async fn update_library(state: &Arc<AppState>, id: &str, req: Request<Body>) -> Response {
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut found = None;
+    let mut bad_sub = false;
+    let r = state.st.update(|c| {
+        let others = c.libraries.clone();
+        if let Some(l) = c.libraries.iter_mut().find(|l| l.id == id) {
+            if let Some(n) = v
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                l.name = n.into();
+            }
+            if let Some(s) = v.get("local_subdir").and_then(Value::as_str) {
+                let sub = sanitize_subdir(s);
+                if sub.is_empty() {
+                    bad_sub = true;
+                    return Ok(());
+                }
+                l.local_subdir = unique_subdir(&others, &sub, id);
+            }
+            if let Some(b) = v.get("enabled").and_then(Value::as_bool) {
+                l.enabled = b;
+            }
+            found = Some(l.clone());
+        }
+        Ok(())
+    });
+    if let Err(e) = r {
+        return err_json(500, e.to_string());
+    }
+    if bad_sub {
+        return err_json(400, "本地子目录名不合法");
+    }
+    match found {
+        Some(l) => json_response(200, &l),
+        None => err_json(404, "媒体库不存在"),
+    }
+}
+async fn reorder_libraries(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let ids: Vec<String> = v
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return err_json(400, "缺少排序列表");
+    }
+    let r = state.st.update(|c| {
+        let by: HashMap<String, Library> = c
+            .libraries
+            .iter()
+            .map(|l| (l.id.clone(), l.clone()))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for id in &ids {
+            if let Some(l) = by.get(id) {
+                if seen.insert(id.clone()) {
+                    out.push(l.clone());
+                }
+            }
+        }
+        for l in &c.libraries {
+            if !seen.contains(&l.id) {
+                out.push(l.clone());
+            }
+        }
+        c.libraries = out;
+        Ok(())
+    });
+    match r {
+        Ok(()) => json_response(200, &json!({"ok":true})),
+        Err(e) => err_json(500, e.to_string()),
+    }
+}
+fn delete_library(state: &Arc<AppState>, id: &str) -> Response {
+    let mut found = false;
+    let r = state.st.update(|c| {
+        let before = c.libraries.len();
+        c.libraries.retain(|l| l.id != id);
+        found = c.libraries.len() < before;
+        Ok(())
+    });
+    if let Err(e) = r {
+        return err_json(500, e.to_string());
+    }
+    if !found {
+        return err_json(404, "媒体库不存在");
+    }
+    let _ = state.st.drop_manifest(id);
+    json_response(200, &json!({"ok":true}))
+}
+
+fn scan_busy_response() -> Response {
+    err_json(409, "已有生成任务在进行中，请稍候")
+}
+fn ensure_base_url(state: &Arc<AppState>, h: &axum::http::HeaderMap) -> Option<String> {
+    let cfg = state.st.config();
+    let existing = cfg.public_base_url.trim().trim_end_matches('/').to_string();
+    if !existing.is_empty() {
+        return Some(existing);
+    }
+    let scheme = h
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| *s == "https" || *s == "http")
+        .unwrap_or("http");
+    let host = h
+        .get("x-forwarded-host")
+        .or_else(|| h.get("host"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if host.is_empty() {
+        return None;
+    }
+    let base = format!("{scheme}://{host}");
+    let _ = state.st.update(|c| {
+        if c.public_base_url.trim().is_empty() {
+            c.public_base_url = base.clone();
+        }
+        Ok(())
+    });
+    Some(base)
+}
+async fn scan_library(state: &Arc<AppState>, id: &str, req: Request<Body>) -> Response {
+    let hint = ensure_base_url(state, req.headers());
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let force = v.get("force").and_then(Value::as_bool).unwrap_or(false);
+    run_scan(
+        state.clone(),
+        Some(id.to_string()),
+        None,
+        None,
+        None,
+        force,
+        hint,
+    )
+    .await
+}
+async fn scan_all(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let hint = ensure_base_url(state, req.headers());
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let force = v.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let lib_id = v
+        .get("library_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let sub_fid = v.get("sub_fid").and_then(Value::as_str).map(str::to_string);
+    let sub_name = v
+        .get("sub_name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let ids = v.get("library_ids").and_then(Value::as_array).map(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    run_scan(state.clone(), lib_id, sub_fid, sub_name, ids, force, hint).await
+}
+
+pub async fn run_scan(
+    state: Arc<AppState>,
+    library_id: Option<String>,
+    sub_fid: Option<String>,
+    sub_name: Option<String>,
+    library_ids: Option<Vec<String>>,
+    force: bool,
+    base_hint: Option<String>,
+) -> Response {
+    let Ok(guard) = state.sync_mu.clone().try_lock_owned() else {
+        return scan_busy_response();
+    };
+    state
+        .syncing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    struct ResetGuard {
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+        state: Arc<AppState>,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            self.state
+                .syncing
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _reset = ResetGuard {
+        state: state.clone(),
+        _guard: guard,
+    };
+    let q = state.quark();
+    let cfg = state.st.config();
+    let build = |fid: &str, name: &str| {
+        state.stream_url(
+            base_hint
+                .as_deref()
+                .unwrap_or(if cfg.public_base_url.is_empty() {
+                    "http://localhost:28090"
+                } else {
+                    &cfg.public_base_url
+                }),
+            fid,
+            name,
+        )
+    };
+
+    if let Some(sf) = sub_fid.filter(|s| !s.is_empty()) {
+        let owner = library_id
+            .as_deref()
+            .and_then(|id| state.find_library(id))
+            .or_else(|| cfg.libraries.first().cloned());
+        let Some(lib) = owner else {
+            return err_json(404, "媒体库不存在");
+        };
+        let sn = sub_name.unwrap_or_default();
+        let sum = strm::sync_subtree(q.as_ref(), &state.st, &lib, &sf, &sn, force, &build).await;
+        update_lib_scan(&state, &lib.id, &sum);
+        if sum.error.is_empty() {
+            super::scrape_jobs::trigger_auto(
+                &state,
+                &lib,
+                &strm::subtree_rel(&lib.local_subdir, &sn),
+            );
+        }
+        return json_response(
+            200,
+            &json!({"ok":sum.error.is_empty(),"name":if sn.is_empty(){&lib.name}else{&sn},"summary":sum}),
+        );
+    }
+
+    let libs: Vec<Library> = if let Some(ref id) = library_id {
+        let Some(l) = state.find_library(id) else {
+            return err_json(404, "媒体库不存在");
+        };
+        vec![l]
+    } else if let Some(ids) = library_ids.filter(|v| !v.is_empty()) {
+        cfg.libraries
+            .iter()
+            .filter(|l| ids.contains(&l.id))
+            .cloned()
+            .collect()
+    } else {
+        cfg.libraries
+            .iter()
+            .filter(|l| l.enabled)
+            .cloned()
+            .collect()
+    };
+    if library_id.is_some() && libs.is_empty() {
+        return err_json(404, "媒体库不存在");
+    }
+    let mut results = Vec::new();
+    let mut first_sum = ScanSummary::default();
+    for (idx, lib) in libs.iter().enumerate() {
+        let sum = strm::sync_library(q.as_ref(), &state.st, lib, force, &build).await;
+        if idx == 0 {
+            first_sum = sum.clone();
+        }
+        update_lib_scan(&state, &lib.id, &sum);
+        if sum.error.is_empty() {
+            super::scrape_jobs::trigger_auto(&state, lib, "");
+        }
+        results.push(json!({"library_id":lib.id,"id":lib.id,"name":lib.name,"summary":sum}));
+    }
+    if library_id.is_some() && libs.len() == 1 {
+        return json_response(
+            200,
+            &json!({"ok":first_sum.error.is_empty(),"name":libs[0].name,"summary":first_sum,"results":results}),
+        );
+    }
+    json_response(200, &json!({"ok":true,"results":results}))
+}
+fn update_lib_scan(state: &AppState, id: &str, sum: &ScanSummary) {
+    let count = state.st.manifest(&manifest_lib_id(state, id)).len();
+    let _ = state.st.update(|c| {
+        if let Some(l) = c.libraries.iter_mut().find(|l| l.id == id) {
+            l.file_count = count;
+            l.last_scan = Some(sum.clone());
+        }
+        Ok(())
+    });
+}
+fn manifest_lib_id(_s: &AppState, id: &str) -> String {
+    id.to_string()
+}
+
+fn stream_url(state: &Arc<AppState>, q: &HashMap<String, String>, req: &Request<Body>) -> Response {
+    let fid = q.get("fid").map(String::as_str).unwrap_or("").trim();
+    if fid.is_empty() {
+        return err_json(400, "缺少 fid");
+    }
+    let base = state.ensure_base_url(req);
+    if base.is_empty() {
+        return err_json(400, "无法确定访问地址，请先在设置中填写基础地址");
+    }
+    let name = q.get("name").map(String::as_str).unwrap_or("");
+    json_response(200, &json!({"url":state.stream_url(&base,fid,name)}))
+}
+
+fn validate_new_name(old: &str, new: &str) -> Result<(), &'static str> {
+    if new.is_empty() {
+        return Err("新名称为空");
+    }
+    if new.chars().count() > 180 {
+        return Err("新名称过长");
+    }
+    if new.chars().any(strm::is_invalid_name_char) {
+        return Err("新名称包含非法字符");
+    }
+    if !rename::is_video(new) {
+        return Err("新名称必须保留视频扩展名");
+    }
+    if rename::extension(old).to_lowercase() != rename::extension(new).to_lowercase() {
+        return Err("不能修改扩展名");
+    }
+    Ok(())
+}
+
+async fn rename_preview(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let fid = v.get("fid").and_then(Value::as_str).unwrap_or("").trim();
+    if fid.is_empty() {
+        return err_json(400, "缺少文件夹 fid");
+    }
+    let fp = clean_path(v.get("folder_path").and_then(Value::as_str).unwrap_or(""));
+    let mut fname = v
+        .get("folder_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if fname.is_empty() {
+        fname = path_base(&fp);
+    }
+    if fname.is_empty() {
+        fname = "未命名剧集".into();
+    }
+    let mut items = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    collect_rename_dirs(state, fid, &fname, 0, &mut items, &mut warnings, &mut 0).await;
+    if items.is_empty() && !warnings.is_empty() {
+        return err_json(502, warnings.join("；"));
+    }
+    let plan = rename::build_plan(
+        &fname,
+        items,
+        rename::Options {
+            series: v
+                .get("series")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .into(),
+            season: v.get("season").and_then(Value::as_i64).unwrap_or(0) as i32,
+        },
+    );
+    json_response(
+        200,
+        &json!({"plan":plan,"folder":{"fid":fid,"name":fname,"path":fp},"warning":warnings.join("；")}),
+    )
+}
+fn collect_rename_dirs<'a>(
+    state: &'a Arc<AppState>,
+    fid: &'a str,
+    dname: &'a str,
+    depth: usize,
+    items: &'a mut Vec<rename::Item>,
+    warnings: &'a mut Vec<String>,
+    listed: &'a mut usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        if *listed >= 80 {
+            return;
+        }
+        *listed += 1;
+        let files = match state.quark().list(fid).await {
+            Ok(f) => f,
+            Err(e) => {
+                warnings.push(format!("读取子目录 {dname} 失败: {e}"));
+                return;
+            }
+        };
+        for f in files {
+            if !f.is_dir() {
+                if rename::is_video(&f.file_name) {
+                    items.push(rename::Item {
+                        fid: f.fid,
+                        name: f.file_name,
+                        dir_fid: fid.into(),
+                        dir_name: dname.into(),
+                    });
+                }
+            } else if depth < 2 {
+                collect_rename_dirs(
+                    state,
+                    &f.fid,
+                    &f.file_name,
+                    depth + 1,
+                    items,
+                    warnings,
+                    listed,
+                )
+                .await;
+            }
+        }
+    })
+}
+
+async fn rename_apply(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let arr = v
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if arr.is_empty() {
+        return err_json(400, "没有需要重命名的文件");
+    }
+    if arr.len() > 500 {
+        return err_json(400, "单次最多重命名 500 个文件");
+    }
+    let mut pending = vec![false; arr.len()];
+    let mut results = vec![RenameItem::default(); arr.len()];
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (i, it) in arr.iter().enumerate() {
+        let fid = it
+            .get("fid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let dir_fid = it
+            .get("dir_fid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let old = it
+            .get("old_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let new = it
+            .get("new_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut r = RenameItem {
+            fid,
+            old_name: old.clone(),
+            new_name: new.clone(),
+            dir_fid: dir_fid.clone(),
+            ok: false,
+            message: String::new(),
+        };
+        if r.fid.is_empty() {
+            r.message = "缺少 fid".into();
+        } else if new == old {
+            r.ok = true;
+            r.message = "名称未变化，已跳过".into();
+        } else if let Err(e) = validate_new_name(&old, &new) {
+            r.message = e.into();
+        } else {
+            let key = format!("{}|{}", dir_fid, new.to_lowercase());
+            if seen.get(&key).is_some_and(|p| pending[*p]) {
+                r.message = "批次内目标名称重复".into();
+            } else {
+                seen.insert(key, i);
+                pending[i] = true;
+            }
+        }
+        results[i] = r;
+    }
+    let (mut ok_count, mut fail_count, mut abort) = (0, 0, String::new());
+    for i in 0..arr.len() {
+        if !pending[i] {
+            continue;
+        }
+        if !abort.is_empty() {
+            results[i].message = abort.clone();
+            continue;
+        }
+        match state
+            .quark()
+            .rename(&results[i].fid, &results[i].new_name)
+            .await
+        {
+            Ok(()) => {
+                results[i].ok = true;
+                results[i].message = "重命名成功".into();
+                ok_count += 1;
+            }
+            Err(e) => {
+                if e.is_auth() {
+                    abort = "夸克登录已失效，请重新登录后重试".into();
+                }
+                results[i].message = if e.is_auth() {
+                    abort.clone()
+                } else {
+                    e.short_message()
+                };
+            }
+        }
+    }
+    for r in &results {
+        if !r.ok {
+            fail_count += 1;
+        }
+    }
+    let mut batch_id = String::new();
+    if ok_count > 0 {
+        batch_id = random_hex(6);
+        let _ = state.st.add_rename_batch(RenameBatch {
+            id: batch_id.clone(),
+            at: now_ms(),
+            folder_fid: v
+                .get("folder_fid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .into(),
+            folder_path: v
+                .get("folder_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .into(),
+            series: v.get("series").and_then(Value::as_str).unwrap_or("").into(),
+            items: results.clone(),
+            undone: false,
+            undone_at: 0,
+            undo_ok: 0,
+            undo_fail: 0,
+        });
+    }
+    json_response(
+        200,
+        &json!({"batch_id":batch_id,"results":results,"ok":ok_count,"failed":fail_count}),
+    )
+}
+fn rename_history(state: &Arc<AppState>) -> Response {
+    let mut b = state.st.renames();
+    b.truncate(20);
+    json_response(200, &json!({"batches":b}))
+}
+fn clear_renames(state: &Arc<AppState>) -> Response {
+    match state.st.clear_renames() {
+        Ok(n) => json_response(200, &json!({"ok":true,"cleared":n})),
+        Err(e) => err_json(500, e.to_string()),
+    }
+}
+fn clear_plays(state: &Arc<AppState>) -> Response {
+    match state.st.clear_plays() {
+        Ok(n) => {
+            state.plays.lock().unwrap().clear();
+            json_response(200, &json!({"ok":true,"cleared":n}))
+        }
+        Err(e) => err_json(500, e.to_string()),
+    }
+}
+async fn rename_undo(state: &Arc<AppState>, req: Request<Body>) -> Response {
+    let v: Value = match super::body_json(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+    let Some(b) = state.st.renames().into_iter().find(|b| b.id == id) else {
+        return err_json(404, "未找到该重命名记录");
+    };
+    if b.undone {
+        return err_json(400, "该批次已经撤销过了");
+    }
+    let (mut ok_n, mut fail_n, mut first_err) = (0, 0, String::new());
+    for it in b.items.iter().rev() {
+        if !it.ok || it.old_name == it.new_name {
+            continue;
+        }
+        match state.quark().rename(&it.fid, &it.old_name).await {
+            Ok(()) => ok_n += 1,
+            Err(e) => {
+                fail_n += 1;
+                if first_err.is_empty() {
+                    first_err = e.short_message();
+                }
+            }
+        }
+    }
+    let _ = state.st.update_rename_batch(id, |b| {
+        b.undone = true;
+        b.undone_at = now_ms();
+        b.undo_ok = ok_n;
+        b.undo_fail = fail_n;
+    });
+    if first_err.is_empty() {
+        json_response(200, &json!({"ok":ok_n,"failed":fail_n}))
+    } else {
+        json_response(
+            200,
+            &json!({"ok":ok_n,"failed":fail_n,"message":format!("部分文件撤销失败: {first_err}")}),
+        )
+    }
+}
+
+pub fn _unused(_: QuarkError) {}

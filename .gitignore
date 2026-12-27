@@ -1,0 +1,10 @@
+# 本地运行数据与构建产物（含密钥、加密 Cookie），绝不入库；只匹配仓库根目录
+/target/
+/data/
+/strm/
+/dist/
+*.exe
+*.log
+.DS_Store
+config.json
+secret.key

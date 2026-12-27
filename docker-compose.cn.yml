@@ -1,0 +1,22 @@
+# 国内网络本地构建：docker compose -f docker-compose.cn.yml up -d --build
+# 若 daocloud 镜像加速不可用，把 RUST_IMAGE / RUNTIME_IMAGE 换成你可用的镜像源地址
+services:
+  quarkstrm:
+    image: quarkstrm-rs:latest
+    build:
+      context: .
+      args:
+        RUST_IMAGE: docker.m.daocloud.io/library/rust:1-alpine3.21
+        RUNTIME_IMAGE: docker.m.daocloud.io/library/alpine:3.21
+        CARGO_INDEX: "sparse+https://rsproxy.cn/index/"
+        VERSION: "0.1.35"
+    container_name: quarkstrm-rs
+    user: "0:0"
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./data:/app/data
+      - ./strm:/app/strm
+    environment:
+      TZ: Asia/Shanghai
+      QSTRM_PORT: "28090"
