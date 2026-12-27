@@ -15,7 +15,7 @@
 - HTTP 客户端：reqwest 0.12，`default-features = false` + `rustls-tls` + `stream/json/cookies/socks`。
 - 持久化与加密：serde / serde_json、AES-256-GCM、HMAC-SHA256、subtle 常量时间比较。
 - 参数解析：clap（`src/main.rs::normalized_args` 将原版 `-port`、`-data`、`-strm` 单横线参数转成 `--`）。
-- 前端：无 npm 构建；`web/` 内 4 个文件（`index.html`、`app.js`、`style.css`、`vendor/qrcode.js`）从原版逐字节复制（SHA256 已核对一致），通过 `include_bytes!` 内嵌，`assets/logo.svg` 直接内嵌；`assets/logo.png` 原字节无损切分存为文本 `assets/logo.1..6.b64part`，由 `build.rs` 按序拼接、去空白并在编译期解码到 `OUT_DIR/logo.png` 后内嵌（解码后 SHA256 与原版 PNG 完全一致），方便走纯文本 API 推送且不影响 CI/Docker 构建。
+- 前端：无 npm 构建；`web/` 内 4 个文件（`index.html`、`app.js`、`style.css`、`vendor/qrcode.js`）从原版逐字节复制（内容沿用原版，统一 LF 换行），通过 `include_bytes!` 内嵌；`assets/logo.svg` 直接内嵌，图标 `assets/logo.png` 使用原版二进制原文件并通过 `include_bytes!("../../assets/logo.png")` 内嵌。
 
 ## 3. 模块地图
 
