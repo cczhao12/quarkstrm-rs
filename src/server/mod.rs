@@ -525,4 +525,3 @@ pub fn run_background(state: Arc<AppState>) {
         }
     });
 }
-
