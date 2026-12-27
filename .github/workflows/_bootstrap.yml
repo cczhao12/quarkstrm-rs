@@ -5,7 +5,6 @@ on:
     branches: ["main"]
     paths:
       - ".github/workflows/_bootstrap.yml"
-      - ".bootstrap-trigger"
 
 permissions:
   contents: write
@@ -16,51 +15,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  unpack:
+  fmt:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run bootstrap and report via issue
+      - name: cargo fmt src and push non-workflow changes
         env:
           GH_TOKEN: ${{ github.token }}
-          SRC_URL: "https://aka.doubaocdn.com/s/xjKU3xtVsY"
-          EXPECTED_SHA256: "518329630f17e3ec3f6a886f83d65f531e4e708bec3e0faab8750f88700020fd"
         run: |
           python3 - <<'PY'
-          import base64, hashlib, json, os, shutil, subprocess, tarfile, urllib.request
-          log_lines = []
+          import json, os, subprocess, urllib.request
+          logs = []
           def run(cmd):
               p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
-              log_lines.append(f"$ {cmd}\nrc={p.returncode}\n{p.stdout}\n{p.stderr}")
+              logs.append(f"$ {cmd}\nrc={p.returncode}\n{p.stdout}\n{p.stderr}")
               return p.returncode
-          rc_dl = run(f'curl -sS -fL --connect-timeout 20 --max-time 90 -w "HTTP=%{{http_code}} SIZE=%{{size_download}}" "{os.environ["SRC_URL"]}" -o /tmp/src.tar.gz')
-          if rc_dl == 0:
-              data = open('/tmp/src.tar.gz','rb').read()
-              log_lines.append(f"size={len(data)} sha256={hashlib.sha256(data).hexdigest()} expected={os.environ['EXPECTED_SHA256']}")
-              os.makedirs('/tmp/src', exist_ok=True)
-              try:
-                  with tarfile.open('/tmp/src.tar.gz') as tf:
-                      tf.extractall('/tmp/src')
-                  log_lines.append("tar extracted ok, entries sample: " + str(os.listdir('/tmp/src')[:10]))
-                  run('cp -a /tmp/src/. . && rm -rf .github/workflows/build.yml')
-                  # restore workflows dir from HEAD except we keep only non-workflow tree
-                  run('git checkout HEAD -- .github')
-                  run('git config user.name "github-actions[bot]" && git config user.email "github-actions[bot]@users.noreply.github.com"')
-                  run('git add -A -- . ":!.github"')
-                  run('git status --short | head -60')
-                  run('git commit -m "feat: add Rust rewrite source files (no workflow changes)"')
-                  run('git push origin HEAD:main')
-              except Exception as e:
-                  log_lines.append(f"EXC: {type(e).__name__}: {e}")
-          body = "\n\n".join(log_lines)[:60000]
+          run('cargo fmt --all')
+          run('cargo fmt --all -- --check')
+          run('git config user.name "github-actions[bot]" && git config user.email "github-actions[bot]@users.noreply.github.com"')
+          run('git add src tests')
+          run('git commit -m "style: apply cargo fmt" || true')
+          run('git push origin HEAD:main')
+          body = "\n\n".join(logs)[:60000]
           req = urllib.request.Request(
               "https://api.github.com/repos/cczhao12/quarkstrm-rs/issues",
-              data=json.dumps({"title": f"bootstrap-report-{os.environ.get('GITHUB_RUN_ID')}", "body": body}).encode(),
+              data=json.dumps({"title": f"fmt-report-{os.environ.get('GITHUB_RUN_ID')}", "body": body}).encode(),
               headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "User-Agent": "bootstrap-agent"},
               method="POST")
           try:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   print("issue created", resp.status)
           except Exception as e:
-              print("issue create failed:", e, getattr(e, "read", lambda: b"")().decode(errors="replace"))
+              print("issue create failed:", e)
           PY
