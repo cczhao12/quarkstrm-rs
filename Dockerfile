@@ -10,7 +10,9 @@ ARG CARGO_INDEX
 RUN apk add --no-cache build-base musl-dev ca-certificates
 WORKDIR /src
 RUN mkdir -p /usr/local/cargo \
-    && printf '[source.crates-io]\nreplace-with = "custom"\n[source.custom]\nregistry = "%s"\n' "$CARGO_INDEX" > /usr/local/cargo/config.toml
+    && if [ "$CARGO_INDEX" != "sparse+https://index.crates.io/" ]; then \
+         printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "$CARGO_INDEX" > /usr/local/cargo/config.toml; \
+       fi
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
