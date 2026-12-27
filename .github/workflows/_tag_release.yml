@@ -1,0 +1,101 @@
+name: release-trigger-once
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/_tag_release.yml"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  trigger-and-watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create v0.1.35 tag, dispatch release=true, watch run and verify image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, subprocess, time, urllib.error, urllib.request
+
+          TOKEN = os.environ['GH_TOKEN']
+          API = 'https://api.github.com/repos/cczhao12/quarkstrm-rs'
+          H = {'Authorization': f'Bearer {TOKEN}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'release-agent'}
+          out = {}
+
+          def req(method, url, payload=None, headers=None, raw=False):
+              hh = dict(H)
+              if headers: hh.update(headers)
+              data = json.dumps(payload).encode() if payload is not None else None
+              r = urllib.request.Request(url, data=data, headers=hh, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=30) as resp:
+                      body = resp.read()
+                      return resp.status, (body if raw else (json.loads(body) if body else None))
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode(errors='replace')
+
+          st, _ = req('GET', API + '/git/ref/tags/v0.1.35')
+          if st == 404:
+              st, res = req('POST', API + '/git/refs', {'ref': 'refs/tags/v0.1.35', 'sha': 'f06a9308fbfac86165d6b7295d4a75addfe9a6ef'})
+              out['create_tag'] = {'status': st, 'result': res if st >= 300 else res.get('ref')}
+          else:
+              out['create_tag'] = {'status': 'already_exists'}
+
+          before, _ = req('GET', API + '/actions/workflows/build.yml/runs?per_page=10')
+          before_ids = {x['id'] for x in (before or {}).get('workflow_runs', [])}
+
+          st, res = req('POST', API + '/actions/workflows/build.yml/dispatches', {'ref': 'v0.1.35', 'inputs': {'release': True}})
+          out['dispatch'] = {'status': st, 'body': res}
+
+          run = None
+          for _ in range(20):
+              time.sleep(10)
+              data, _ = req('GET', API + '/actions/workflows/build.yml/runs?event=workflow_dispatch&per_page=10')
+              for item in (data or {}).get('workflow_runs', []):
+                  if item['id'] not in before_ids and item.get('head_branch') == 'v0.1.35':
+                      run = item
+                      break
+              if run: break
+          out['run'] = {'id': run and run['id'], 'url': run and run['html_url']}
+
+          if run:
+              for _ in range(100):
+                  time.sleep(15)
+                  cur, _ = req('GET', f"{API}/actions/runs/{run['id']}")
+                  if cur and cur.get('status') == 'completed':
+                      out['run']['status'] = cur.get('status')
+                      out['run']['conclusion'] = cur.get('conclusion')
+                      break
+                  out['run']['status'] = cur and cur.get('status')
+              jobs, _ = req('GET', f"{API}/actions/runs/{run['id']}/jobs?per_page=20")
+              out['jobs'] = [{ 'name': j['name'], 'conclusion': j['conclusion'] } for j in (jobs or {}).get('jobs', [])]
+
+          rel, _ = req('GET', API + '/releases/tags/v0.1.35')
+          if isinstance(rel, dict):
+              out['release'] = {'tag_name': rel.get('tag_name'), 'html_url': rel.get('html_url'), 'assets': [a['name'] for a in rel.get('assets', [])]}
+
+          try:
+              st, tok = req('GET', 'https://ghcr.io/token?scope=repository:cczhao12/quarkstrm-rs:pull', headers={'Authorization': ''}, raw=True)
+              tokval = json.loads(tok)['token']
+              import urllib.request as ur
+              mr = ur.Request('https://ghcr.io/v2/cczhao12/quarkstrm-rs/manifests/latest', headers={'Authorization': f'Bearer {tokval}', 'Accept': 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json'})
+              with ur.urlopen(mr, timeout=20) as mr_resp:
+                  out['ghcr_anonymous_pull_latest'] = mr_resp.status
+          except urllib.error.HTTPError as e:
+              out['ghcr_anonymous_pull_latest'] = e.code
+          except Exception as e:
+              out['ghcr_anonymous_pull_latest'] = repr(e)
+
+          os.makedirs('/tmp/report', exist_ok=True)
+          open('/tmp/TAG_REPORT.json', 'w').write(json.dumps(out, ensure_ascii=False, indent=2))
+          subprocess.run('git config user.name "github-actions[bot]" && git config user.email "github-actions[bot]@users.noreply.github.com"', shell=True, check=True)
+          subprocess.run('git checkout -B ci-report', shell=True, check=True)
+          subprocess.run('cp /tmp/TAG_REPORT.json TAG_REPORT.json', shell=True, check=True)
+          subprocess.run('git add TAG_REPORT.json && git commit -m "ci: v0.1.35 release report" && git push -f origin ci-report', shell=True, check=True)
+          PY
