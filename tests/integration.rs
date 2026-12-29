@@ -120,8 +120,14 @@ async fn mock_server_handler(
         let dir = |fid: &str, name: &str| json!({"fid":fid,"file_name":name,"dir":true,"file":false,"size":0,"updated_at":1700000000000i64});
         let vid = |fid: &str, name: &str| json!({"fid":fid,"file_name":name,"dir":false,"file":true,"size":20,"updated_at":1700000001000i64});
         let list = match pdir {
-            "0" => vec![dir("d_tv", "电视剧"), dir("d_movie", "电影")],
+            "0" => vec![
+                dir("d_tv", "电视剧"),
+                dir("d_movie", "电影"),
+                dir("d_cat", "分类库"),
+            ],
             "d_tv" => vec![dir("d_drama", "庆余年"), dir("d_drama2", "繁花")],
+            "d_cat" => vec![dir("d_mid", "国产")],
+            "d_mid" => vec![dir("d_drama", "庆余年")],
             "d_drama" => vec![vid("f1", "01.mp4"), vid("f2", "第02集.mp4")],
             "d_drama2" => vec![vid("f9", "01.mkv")],
             "d_movie" => vec![vid("f3", "流浪地球.mp4")],
@@ -285,10 +291,39 @@ async fn full_http_strm_stream_rename_and_scrape_contract() {
 
     let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=0", None, false).await;
     assert_eq!(j(&b)["level2"], true);
+    let find_entry = |b: &[u8], fid: &str| -> Value {
+        let v = j(b);
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["fid"] == fid)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find_entry(&b, "d_movie")["file_count"], 1);
+    assert_eq!(find_entry(&b, "d_tv")["file_count"], 0);
     let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_drama", None, false).await;
     assert_eq!(j(&b)["level2"], false);
+    assert_eq!(j(&b)["entries"][0]["file_count"], Value::Null);
+    assert_eq!(j(&b)["entries"][0]["size"], 20);
     let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_tv", None, false).await;
     assert_eq!(j(&b)["level2"], true);
+    assert_eq!(find_entry(&b, "d_drama")["file_count"], 2);
+    assert_eq!(find_entry(&b, "d_drama2")["file_count"], 1);
+    let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_cat", None, false).await;
+    assert_eq!(j(&b)["level2"], false);
+    assert_eq!(find_entry(&b, "d_mid")["file_count"], 0);
+    let (_, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files?fid=d_tv&probe=0",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(j(&b)["level2"], false);
+    assert_eq!(j(&b)["entries"][0]["file_count"], Value::Null);
 
     let (st, _, b) = req(
         &e.app,

@@ -596,7 +596,7 @@ function enterLibraryFolder(id) {
 }
 
 // ---------------- 网盘 ----------------
-// sortedFilesEntries 返回按当前排序规则排好的副本：目录始终在前；名称按中文/数字自然序，日期与大小按数值。
+// sortedFilesEntries 返回按当前排序规则排好的副本：目录始终在前；名称按中文/数字自然序，日期、大小与文件数按数值。
 function sortedFilesEntries(f, fid) {
   var arr = (f.entries || []).slice();
   var st = (f.sorts && f.sorts[fid]) || { key: 'name', dir: 'asc' };
@@ -605,6 +605,7 @@ function sortedFilesEntries(f, fid) {
     var r = 0;
     if (st.key === 'updated_at') r = (a.updated_at || 0) - (b.updated_at || 0);
     else if (st.key === 'size') r = (a.size || 0) - (b.size || 0);
+    else if (st.key === 'file_count') r = (a.file_count == null ? -1 : a.file_count) - (b.file_count == null ? -1 : b.file_count);
     else r = String(a.name).localeCompare(String(b.name), 'zh-CN', { numeric: true, sensitivity: 'base' });
     if (r === 0) r = String(a.name).localeCompare(String(b.name), 'zh-CN', { numeric: true });
     return st.dir === 'desc' ? -r : r;
@@ -786,12 +787,19 @@ function pageFiles() {
   var sel = f.selected || {};
   var selCount = Object.keys(sel).length;
   var selDirCount = Object.keys(sel).filter(function (k) { return sel[k].dir; }).length;
-  var list = sortedFilesEntries(f, curFid);
   var renameOpen = !!(f.renameOpen && state.rename.fid);
   // 只有当前目录里直接放着视频文件时才显示「智能重命名」（仅包含子文件夹的目录不显示）
   var hasDirectVideo = (f.entries || []).some(function (e) { return !e.dir && e.is_video; });
   // 第 2 级目录（子文件夹直接装着视频）的文件夹行显示「刮削」「生成STRM」，不显示「设为媒体库」
   var level2 = f.level2 === true;
+  // 目录层级约定：直接放着视频文件的是第 1 级目录（保留「大小」列）；
+  // 二级（子文件夹直接装视频）及三级以上目录不直接装视频，改为显示「文件数」（各子文件夹直接包含的文件个数）。
+  var isLevel1 = hasDirectVideo;
+  if (!isLevel1 && f.sorts && f.sorts[curFid] && f.sorts[curFid].key === 'size') {
+    f.sorts[curFid] = { key: 'file_count', dir: f.sorts[curFid].dir };
+    saveFileSorts();
+  }
+  var list = sortedFilesEntries(f, curFid);
   var allChecked = list.length > 0 && list.every(function (e) { return sel[e.fid] !== undefined; });
   var h = [];
   h.push('<div class="page-head"><div><h1>夸克网盘</h1><p class="sub">进入放有剧集视频的文件夹后，右上角会出现「智能重命名」；文件夹行可「设为媒体库」或直接「生成STRM」（二级目录可在生成前先「刮削」）；二级目录勾选多项后可批量刮削、批量生成STRM 或批量删除，其他目录仅支持批量删除，右键有更多操作。</p></div>' +
@@ -819,12 +827,13 @@ function pageFiles() {
   } else if (!f.entries.length) {
     h.push('<div class="empty"><div class="big">空文件夹</div>这里什么也没有。</div>');
   } else {
-    h.push('<div class="table-wrap"><table class="table compact"><thead><tr><th style="width:30px"><input type="checkbox" id="files-check-all"' + (allChecked ? ' checked' : '') + (f.batchBusy ? ' disabled' : '') + ' title="全选"></th>' + sortTh('名称', 'name', curFid) + sortTh('大小', 'size', curFid) + sortTh('修改时间', 'updated_at', curFid) + '<th style="text-align:right">操作</th></tr></thead><tbody>');
+    h.push('<div class="table-wrap"><table class="table compact"><thead><tr><th style="width:30px"><input type="checkbox" id="files-check-all"' + (allChecked ? ' checked' : '') + (f.batchBusy ? ' disabled' : '') + ' title="全选"></th>' + sortTh('名称', 'name', curFid) + (isLevel1 ? sortTh('大小', 'size', curFid) : sortTh('文件数', 'file_count', curFid)) + sortTh('修改时间', 'updated_at', curFid) + '<th style="text-align:right">操作</th></tr></thead><tbody>');
     list.forEach(function (e) {
       var ic = e.dir ? 'folder' : (e.is_video ? 'video' : 'file');
       var nameHtml = e.dir ? '<span class="txt" data-action="files-dir" data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '">' + esc(e.name) + '</span>' : '<span class="txt">' + esc(e.name) + '</span>';
       var rowAttrs = ' data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.dir ? '1' : '0') + '" data-video="' + (e.is_video ? '1' : '0') + '"';
-      h.push('<tr data-row="1"' + rowAttrs + '><td><input type="checkbox" class="file-check" data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.dir ? '1' : '0') + '"' + (sel[e.fid] !== undefined ? ' checked' : '') + (f.batchBusy ? ' disabled' : '') + '></td><td><div class="t-name ' + (e.dir ? 'dir' : '') + '">' + icon(ic) + nameHtml + '</div></td><td class="nowrap muted small">' + (e.dir ? '—' : fmtSize(e.size)) + '</td><td class="nowrap muted small">' + fmtTime(e.updated_at) + '</td><td><div class="t-actions">');
+      var metricHtml = isLevel1 ? (e.dir ? '—' : fmtSize(e.size)) : (e.dir && e.file_count != null ? String(e.file_count) : '—');
+      h.push('<tr data-row="1"' + rowAttrs + '><td><input type="checkbox" class="file-check" data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.dir ? '1' : '0') + '"' + (sel[e.fid] !== undefined ? ' checked' : '') + (f.batchBusy ? ' disabled' : '') + '></td><td><div class="t-name ' + (e.dir ? 'dir' : '') + '">' + icon(ic) + nameHtml + '</div></td><td class="nowrap muted small">' + metricHtml + '</td><td class="nowrap muted small">' + fmtTime(e.updated_at) + '</td><td><div class="t-actions">');
       if (e.dir) {
         if (!level2) {
           h.push('<button class="btn ghost sm" data-action="lib-from-dir"' + rowAttrs + '>' + icon('film') + '设为媒体库</button>');
@@ -842,7 +851,7 @@ function pageFiles() {
       h.push('</div></td></tr>');
     });
     h.push('</tbody></table></div>');
-    h.push('<div class="hint mt12">提示：在任意一行上点右键，可以快速打开 / 重命名 / 删除；二级目录勾选多项后，右上角会出现「批量刮削」「批量生成STRM」和「删除所选」。</div>');
+    h.push('<div class="hint mt12">提示：在任意一行上点右键，可以快速打开 / 重命名 / 删除；二级目录勾选多项后，右上角会出现「批量刮削」「批量生成STRM」和「删除所选」。' + (!isLevel1 ? '<br>「文件数」统计该文件夹内直接包含的文件个数（不含子文件夹），首次读取较多子目录时稍慢，5 分钟内使用缓存。' : '') + '</div>');
   }
   h.push('</div>');
   return h.join('');

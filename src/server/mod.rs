@@ -51,6 +51,10 @@ struct ProbeEntry {
     has_video: bool,
     at: Instant,
 }
+struct FileCountEntry {
+    file_count: usize,
+    at: Instant,
+}
 pub struct PendingScrape {
     pub libs: Vec<crate::store::Library>,
     pub key: String,
@@ -65,6 +69,7 @@ pub struct AppState {
     pub links: Mutex<HashMap<String, LinkEntry>>,
     plays: Mutex<HashMap<String, Arc<Mutex<PlaySession>>>>,
     probes: Mutex<HashMap<String, ProbeEntry>>,
+    file_counts: Mutex<HashMap<String, FileCountEntry>>,
     pub syncing: AtomicBool,
     pub sync_mu: Arc<tokio::sync::Mutex<()>>,
     pub scrape_mu: Arc<tokio::sync::Mutex<()>>,
@@ -117,6 +122,7 @@ impl AppState {
             links: Mutex::new(HashMap::new()),
             plays: Mutex::new(HashMap::new()),
             probes: Mutex::new(HashMap::new()),
+            file_counts: Mutex::new(HashMap::new()),
             syncing: AtomicBool::new(false),
             sync_mu: Arc::new(tokio::sync::Mutex::new(())),
             scrape_mu: Arc::new(tokio::sync::Mutex::new(())),

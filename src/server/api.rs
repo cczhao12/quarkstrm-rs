@@ -312,6 +312,7 @@ struct FileEntry {
     dir: bool,
     is_video: bool,
     updated_at: i64,
+    file_count: Option<usize>,
 }
 async fn files(state: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
     let fid = q
@@ -334,6 +335,7 @@ async fn files(state: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
                 name: f.file_name,
                 size: f.size,
                 updated_at: f.updated_at,
+                file_count: None,
             }
         })
         .collect();
@@ -342,12 +344,85 @@ async fn files(state: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
             .cmp(&a.dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    let level2 = if q.get("probe").map(String::as_str) == Some("0") {
-        false
-    } else {
+    let probe_enabled = q.get("probe").map(String::as_str) != Some("0");
+    let level2 = if probe_enabled {
         is_level2(state, &entries).await
+    } else {
+        false
     };
+    // 一级目录约定：当前目录直接放着视频文件，保留「大小」列；
+    // 二级（子文件夹直接含视频）及三级以上目录改为「文件数」列，由后端统计各子文件夹直接包含的文件数。
+    let has_direct_video = entries.iter().any(|e| !e.dir && e.is_video);
+    if probe_enabled && !has_direct_video {
+        fill_dir_file_counts(state, &mut entries).await;
+    }
     json_response(200, &json!({"fid":fid,"entries":entries,"level2":level2}))
+}
+
+async fn fill_dir_file_counts(state: &Arc<AppState>, entries: &mut [FileEntry]) {
+    use futures_util::StreamExt;
+
+    const TTL: Duration = Duration::from_secs(300);
+    const MAX_PROBE: usize = 64;
+    let mut to_fetch: Vec<String> = Vec::new();
+    for e in entries.iter_mut().filter(|e| e.dir) {
+        let cached = state.file_counts.lock().unwrap().get(&e.fid).and_then(|c| {
+            if c.at.elapsed() < TTL {
+                Some(c.file_count)
+            } else {
+                None
+            }
+        });
+        if let Some(cnt) = cached {
+            e.file_count = Some(cnt);
+        } else if to_fetch.len() < MAX_PROBE {
+            to_fetch.push(e.fid.clone());
+        }
+    }
+    if to_fetch.is_empty() {
+        return;
+    }
+    let fetched: Vec<(String, Option<usize>)> =
+        futures_util::stream::iter(to_fetch.into_iter().map(|child_fid| {
+            let st = state.clone();
+            async move {
+                let cnt = st
+                    .quark()
+                    .list(&child_fid)
+                    .await
+                    .ok()
+                    .map(|fs| fs.iter().filter(|f| f.file).count());
+                (child_fid, cnt)
+            }
+        }))
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    let mut cache = state.file_counts.lock().unwrap();
+    if cache.len() >= 2000 {
+        cache.clear();
+    }
+    for (child_fid, cnt) in fetched {
+        if let Some(cnt) = cnt {
+            cache.insert(
+                child_fid,
+                super::FileCountEntry {
+                    file_count: cnt,
+                    at: Instant::now(),
+                },
+            );
+        }
+    }
+    for e in entries.iter_mut().filter(|e| e.dir) {
+        e.file_count = cache.get(&e.fid).and_then(|c| {
+            if c.at.elapsed() < TTL {
+                Some(c.file_count)
+            } else {
+                None
+            }
+        });
+    }
 }
 async fn is_level2(state: &Arc<AppState>, entries: &[FileEntry]) -> bool {
     if entries.iter().any(|e| !e.dir && e.is_video) || !entries.iter().any(|e| e.dir) {
