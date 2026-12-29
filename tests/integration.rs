@@ -18,6 +18,7 @@ struct Env {
     app: Router,
     dir: tempfile::TempDir,
     ranges: Arc<Mutex<Vec<String>>>,
+    sort_calls: Arc<Mutex<Vec<String>>>,
 }
 
 async fn setup() -> Env {
@@ -26,7 +27,8 @@ async fn setup() -> Env {
     std_listener.set_nonblocking(true).unwrap();
     let base = format!("http://{addr}");
     let ranges = Arc::new(Mutex::new(Vec::<String>::new()));
-    let mock = mock_quark(base.clone(), ranges.clone());
+    let sort_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mock = mock_quark(base.clone(), ranges.clone(), sort_calls.clone());
     let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
     tokio::spawn(async move {
         axum::serve(listener, mock).await.unwrap();
@@ -49,6 +51,7 @@ async fn setup() -> Env {
         app: build_router(Arc::new(st)),
         dir,
         ranges,
+        sort_calls,
     }
 }
 
@@ -90,6 +93,7 @@ async fn mock_server_handler(
     req: Request<Body>,
     base: String,
     ranges: Arc<Mutex<Vec<String>>>,
+    sort_calls: Arc<Mutex<Vec<String>>>,
 ) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
@@ -117,8 +121,12 @@ async fn mock_server_handler(
                 .collect()
         });
         let pdir = q.get("pdir_fid").map(String::as_str).unwrap_or("0");
+        sort_calls.lock().unwrap().push(pdir.to_string());
         let dir = |fid: &str, name: &str| json!({"fid":fid,"file_name":name,"dir":true,"file":false,"size":0,"updated_at":1700000000000i64});
         let vid = |fid: &str, name: &str| json!({"fid":fid,"file_name":name,"dir":false,"file":true,"size":20,"updated_at":1700000001000i64});
+        if pdir == "d_risk_bad" {
+            return ok_json(json!({"code":429,"status":429,"message":"too many requests"}));
+        }
         let list = match pdir {
             "0" => vec![
                 dir("d_tv", "电视剧"),
@@ -131,10 +139,41 @@ async fn mock_server_handler(
             "d_drama" => vec![vid("f1", "01.mp4"), vid("f2", "第02集.mp4")],
             "d_drama2" => vec![vid("f9", "01.mkv")],
             "d_movie" => vec![vid("f3", "流浪地球.mp4")],
+            "d_perf" => vec![dir("d_big", "大目录"), dir("d_small", "小目录")],
+            "d_big" => (0..120)
+                .map(|i| vid(&format!("vb{i}"), &format!("v{i:03}.mp4")))
+                .collect(),
+            "d_small" => vec![
+                vid("s1", "01.mp4"),
+                vid("s2", "02.mp4"),
+                vid("s3", "03.mp4"),
+                dir("d_subx", "子季目录"),
+            ],
+            "d_subx" => vec![vid("sx1", "01.mp4")],
+            "d_risk" => vec![dir("d_risk_bad", "限流子库"), dir("d_risk_ok", "正常子库")],
+            "d_risk_ok" => vec![
+                vid("rk1", "1.mp4"),
+                vid("rk2", "2.mp4"),
+                vid("rk3", "3.mp4"),
+            ],
             _ => vec![],
         };
-        let n = list.len();
-        return ok_json(json!({"code":0,"status":200,"data":{"list":list,"total":n}}));
+        let size: usize = q.get("_size").and_then(|s| s.parse().ok()).unwrap_or(100);
+        let page: usize = q
+            .get("_page")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+            .max(1);
+        let total_all = list.len();
+        let start = (page - 1).saturating_mul(size);
+        let page_items: Vec<Value> = if start >= total_all {
+            Vec::new()
+        } else {
+            list[start..std::cmp::min(start + size, total_all)].to_vec()
+        };
+        return ok_json(
+            json!({"code":0,"status":200,"data":{"list":page_items,"total":total_all}}),
+        );
     }
     if path == "/1/clouddrive/file/download" {
         let b = to_bytes(req.into_body(), 1024).await.unwrap();
@@ -217,11 +256,16 @@ fn ok_json(v: Value) -> Response {
         .body(Body::from(v.to_string()))
         .unwrap()
 }
-fn mock_quark(base: String, ranges: Arc<Mutex<Vec<String>>>) -> Router {
+fn mock_quark(
+    base: String,
+    ranges: Arc<Mutex<Vec<String>>>,
+    sort_calls: Arc<Mutex<Vec<String>>>,
+) -> Router {
     let h = move |req: Request<Body>| {
         let b = base.clone();
         let r = ranges.clone();
-        async move { mock_server_handler(req, b, r).await }
+        let sc = sort_calls.clone();
+        async move { mock_server_handler(req, b, r, sc).await }
     };
     Router::new().fallback(any(h))
 }
@@ -289,6 +333,17 @@ async fn full_http_strm_stream_rename_and_scrape_contract() {
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
     assert_eq!(j(&b)["account"]["nickname"], "测试账号");
 
+    let sort_count = |fid: &str| {
+        e.sort_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.as_str() == fid)
+            .count()
+    };
+    let total_sort = || e.sort_calls.lock().unwrap().len();
+
+    // /api/files 主请求不再同步拉取子文件夹文件数：冷缓存下 file_count 为 null，秒开主列表
     let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=0", None, false).await;
     assert_eq!(j(&b)["level2"], true);
     let find_entry = |b: &[u8], fid: &str| -> Value {
@@ -301,18 +356,61 @@ async fn full_http_strm_stream_rename_and_scrape_contract() {
             .unwrap()
             .clone()
     };
+    assert_eq!(find_entry(&b, "d_movie")["file_count"], Value::Null);
+    assert_eq!(find_entry(&b, "d_tv")["file_count"], Value::Null);
+
+    // 分批补数接口返回准确文件数；随后主请求从缓存直接带出 file_count
+    let (st, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files/file-counts?fid=0",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    let c0 = j(&b);
+    assert_eq!(c0["counts"]["d_movie"], 1);
+    assert_eq!(c0["counts"]["d_tv"], 0);
+    assert_eq!(c0["counts"]["d_cat"], 0);
+    assert_eq!(c0["remaining"], 0);
+    assert_eq!(c0["cooldown"], false);
+    let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=0", None, false).await;
     assert_eq!(find_entry(&b, "d_movie")["file_count"], 1);
     assert_eq!(find_entry(&b, "d_tv")["file_count"], 0);
+
     let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_drama", None, false).await;
     assert_eq!(j(&b)["level2"], false);
     assert_eq!(j(&b)["entries"][0]["file_count"], Value::Null);
     assert_eq!(j(&b)["entries"][0]["size"], 20);
     let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_tv", None, false).await;
     assert_eq!(j(&b)["level2"], true);
+    let (_, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files/file-counts?fid=d_tv",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(j(&b)["counts"]["d_drama"], 2);
+    assert_eq!(j(&b)["counts"]["d_drama2"], 1);
+    assert_eq!(j(&b)["remaining"], 0);
+    let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_tv", None, false).await;
     assert_eq!(find_entry(&b, "d_drama")["file_count"], 2);
     assert_eq!(find_entry(&b, "d_drama2")["file_count"], 1);
     let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_cat", None, false).await;
     assert_eq!(j(&b)["level2"], false);
+    let (_, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files/file-counts?fid=d_cat",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(j(&b)["counts"]["d_mid"], 0);
+    let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_cat", None, false).await;
     assert_eq!(find_entry(&b, "d_mid")["file_count"], 0);
     let (_, _, b) = req(
         &e.app,
@@ -324,6 +422,101 @@ async fn full_http_strm_stream_rename_and_scrape_contract() {
     .await;
     assert_eq!(j(&b)["level2"], false);
     assert_eq!(j(&b)["entries"][0]["file_count"], Value::Null);
+
+    // 性能与准确性验证：120 条大目录在 level2 探测中只拉第 1 页（1 次请求而非全量分页），
+    // 分批统计再拉全两页得到精确 120 文件；小目录含 3 文件 + 1 子文件夹 → file_count=3 不含子文件夹。
+    let (st, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_perf", None, false).await;
+    assert_eq!(st, 200);
+    assert_eq!(j(&b)["level2"], true);
+    assert_eq!(
+        sort_count("d_big"),
+        1,
+        "level2 第1页快路径应只请求 1 页 d_big，不应翻全 120 条"
+    );
+
+    // limit=1 小批次：第一次只补一个子目录，返回 remaining=1；第二次补齐剩余并带出缓存值
+    let (_, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files/file-counts?fid=d_perf&limit=1",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(j(&b)["counts"]["d_big"], 120);
+    assert_eq!(j(&b)["remaining"], 1);
+    let (_, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files/file-counts?fid=d_perf&limit=1",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(j(&b)["counts"]["d_big"], 120);
+    assert_eq!(j(&b)["counts"]["d_small"], 3, "文件数不含子文件夹");
+    assert_eq!(j(&b)["remaining"], 0);
+
+    // 缓存新鲜期（10 分钟）内再次请求零新增夸克 /file/sort 请求
+    let before_cache_hit = total_sort();
+    let (_, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files/file-counts?fid=d_perf",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(j(&b)["counts"]["d_big"], 120);
+    assert_eq!(
+        total_sort(),
+        before_cache_hit,
+        "缓存命中不应再调用夸克列表接口"
+    );
+
+    // level2 目录级缓存命中后重复进入同一目录零子目录探测请求
+    let before_lvl2_hit = total_sort();
+    let (_, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_perf", None, false).await;
+    assert_eq!(j(&b)["level2"], true);
+    assert_eq!(
+        total_sort(),
+        before_lvl2_hit + 1,
+        "重复进入仅拉主目录自身 1 次列表，不再探测子目录"
+    );
+
+    // 风控/限流防护：子目录返回 429 时主列表照常 200 秒开（level2 依然判定 true），
+    // 补数接口标记 cooldown=true 停止自动重试，冷却期内重复请求不再打失败的子目录接口。
+    let (st, _, b) = req(&e.app, Method::GET, "/api/files?fid=d_risk", None, false).await;
+    assert_eq!(st, 200);
+    assert_eq!(j(&b)["level2"], true);
+    // 首次补数触发 429 → cooldown=true、remaining=0，失败子目录确实被请求过至少 1 次
+    // （level2 阶段若已被正常子目录短路取消排队中的 429 探测，则其请求数可为 0，属正常的省请求行为）
+    let (_, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files/file-counts?fid=d_risk",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(j(&b)["cooldown"], true);
+    assert_eq!(j(&b)["remaining"], 0);
+    let bad_calls_after_batch = sort_count("d_risk_bad");
+    assert!(bad_calls_after_batch >= 1, "首次补数应实际请求过限流子目录");
+    let (_, _, b) = req(
+        &e.app,
+        Method::GET,
+        "/api/files/file-counts?fid=d_risk",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(
+        sort_count("d_risk_bad"),
+        bad_calls_after_batch,
+        "失败冷却期内不得重复请求限流子目录"
+    );
+    assert_eq!(j(&b)["remaining"], 0);
 
     let (st, _, b) = req(
         &e.app,

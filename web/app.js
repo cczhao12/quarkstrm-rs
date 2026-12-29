@@ -158,7 +158,7 @@ function saveFileSorts() {
   try { localStorage.setItem('qs.files.sorts', JSON.stringify((state.files && state.files.sorts) || {})); } catch (e) {}
 }
 function defaultFiles() {
-  return { loaded: false, loading: false, error: '', entries: [], selected: {}, renameOpen: false, sorts: loadFileSorts(), level2: false, batchBusy: '', batchDone: 0, batchTotal: 0, stack: [{ fid: '0', name: '夸克网盘' }] };
+  return { loaded: false, loading: false, error: '', entries: [], selected: {}, renameOpen: false, sorts: loadFileSorts(), level2: false, batchBusy: '', batchDone: 0, batchTotal: 0, reqSeq: 0, countToken: 0, countsPendingFor: '', stack: [{ fid: '0', name: '夸克网盘' }] };
 }
 var state = {
   status: null,
@@ -245,9 +245,16 @@ function applyRoute() {
   state.view = h;
 }
 window.addEventListener('hashchange', function () {
+  var prevView = state.view;
   applyRoute();
+  if (state.view !== 'files') state.files.countToken = (state.files.countToken || 0) + 1;
   if (state.view === 'files') {
     if (!state.files.loaded && !state.files.loading) loadFiles(state.files.stack[state.files.stack.length - 1].fid);
+    else if (prevView !== 'files' && !state.files.countsPendingFor) {
+      var lv1 = (state.files.entries || []).some(function (e) { return !e.dir && e.is_video; });
+      var hc = (state.files.entries || []).some(function (e) { return e.dir; });
+      if (!lv1 && hc) loadFileCounts(state.files.stack[state.files.stack.length - 1].fid, false);
+    }
     if (state.files.renameOpen) loadRenameHistory();
   }
   if (state.view === 'scrape') loadScrape();
@@ -832,8 +839,9 @@ function pageFiles() {
       var ic = e.dir ? 'folder' : (e.is_video ? 'video' : 'file');
       var nameHtml = e.dir ? '<span class="txt" data-action="files-dir" data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '">' + esc(e.name) + '</span>' : '<span class="txt">' + esc(e.name) + '</span>';
       var rowAttrs = ' data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.dir ? '1' : '0') + '" data-video="' + (e.is_video ? '1' : '0') + '"';
-      var metricHtml = isLevel1 ? (e.dir ? '—' : fmtSize(e.size)) : (e.dir && e.file_count != null ? String(e.file_count) : '—');
-      h.push('<tr data-row="1"' + rowAttrs + '><td><input type="checkbox" class="file-check" data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.dir ? '1' : '0') + '"' + (sel[e.fid] !== undefined ? ' checked' : '') + (f.batchBusy ? ' disabled' : '') + '></td><td><div class="t-name ' + (e.dir ? 'dir' : '') + '">' + icon(ic) + nameHtml + '</div></td><td class="nowrap muted small">' + metricHtml + '</td><td class="nowrap muted small">' + fmtTime(e.updated_at) + '</td><td><div class="t-actions">');
+      var pendingFc = f.countsPendingFor === curFid;
+      var metricHtml = isLevel1 ? (e.dir ? '—' : fmtSize(e.size)) : (e.dir && e.file_count != null ? String(e.file_count) : (e.dir && pendingFc ? '…' : '—'));
+      h.push('<tr data-row="1"' + rowAttrs + '><td><input type="checkbox" class="file-check" data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.dir ? '1' : '0') + '"' + (sel[e.fid] !== undefined ? ' checked' : '') + (f.batchBusy ? ' disabled' : '') + '></td><td><div class="t-name ' + (e.dir ? 'dir' : '') + '">' + icon(ic) + nameHtml + '</div></td><td class="nowrap muted small"' + (e.dir && !isLevel1 ? ' data-fc-fid="' + esc(e.fid) + '"' : '') + '>' + metricHtml + '</td><td class="nowrap muted small">' + fmtTime(e.updated_at) + '</td><td><div class="t-actions">');
       if (e.dir) {
         if (!level2) {
           h.push('<button class="btn ghost sm" data-action="lib-from-dir"' + rowAttrs + '>' + icon('film') + '设为媒体库</button>');
@@ -851,31 +859,113 @@ function pageFiles() {
       h.push('</div></td></tr>');
     });
     h.push('</tbody></table></div>');
-    h.push('<div class="hint mt12">提示：在任意一行上点右键，可以快速打开 / 重命名 / 删除；二级目录勾选多项后，右上角会出现「批量刮削」「批量生成STRM」和「删除所选」。' + (!isLevel1 ? '<br>「文件数」统计该文件夹内直接包含的文件个数（不含子文件夹），首次读取较多子目录时稍慢，5 分钟内使用缓存。' : '') + '</div>');
+    h.push('<div class="hint mt12">提示：在任意一行上点右键，可以快速打开 / 重命名 / 删除；二级目录勾选多项后，右上角会出现「批量刮削」「批量生成STRM」和「删除所选」。' + (!isLevel1 ? '<br>「文件数」统计该文件夹内直接包含的文件个数（不含子文件夹）：列表先秒开，文件数由后台限流小批自动补齐（显示 … 表示统计中）；10 分钟内命中缓存直接展示，点右上角「刷新」可强制重新统计。' : '') + '</div>');
   }
   h.push('</div>');
   return h.join('');
 }
-function loadFiles(fid) {
+function loadFiles(fid, refreshCounts) {
   var f = state.files;
+  f.reqSeq = (f.reqSeq || 0) + 1;
+  var seq = f.reqSeq;
+  // 进入新目录或刷新时立即作废旧目录的文件数补数循环，避免旧目录后台请求继续打夸克接口
+  f.countToken = (f.countToken || 0) + 1;
+  f.countsPendingFor = '';
   f.loading = true;
   f.error = '';
   f.selected = {};
   if (!f.entries.length) renderApp();
   api('GET', '/api/files?fid=' + encodeURIComponent(fid)).then(function (res) {
+    if (seq !== f.reqSeq) return;
     f.loaded = true;
     f.loading = false;
     f.entries = res.entries || [];
     f.level2 = res.level2 === true;
     f.selected = {};
     renderApp();
+    var hasDirectVideo = f.entries.some(function (e) { return !e.dir && e.is_video; });
+    var hasChildDir = f.entries.some(function (e) { return e.dir; });
+    if (!hasDirectVideo && hasChildDir) loadFileCounts(fid, !!refreshCounts);
   }).catch(function (err) {
+    if (seq !== f.reqSeq) return;
     f.loading = false;
     f.error = err.message;
     f.entries = [];
     f.selected = {};
     renderApp();
   });
+}
+// refreshFileCountCells 原地更新「文件数」单元格文本，不整页重绘，不丢勾选与滚动位置。
+function refreshFileCountCells() {
+  var f = state.files;
+  if (!f || state.view !== 'files') return;
+  var cur = f.stack[f.stack.length - 1];
+  if (!cur) return;
+  var isLevel1 = (f.entries || []).some(function (e) { return !e.dir && e.is_video; });
+  if (isLevel1) return;
+  var byId = {};
+  (f.entries || []).forEach(function (e) { byId[e.fid] = e; });
+  var pending = f.countsPendingFor === cur.fid;
+  var cells = document.querySelectorAll('td[data-fc-fid]');
+  for (var i = 0; i < cells.length; i++) {
+    var e = byId[cells[i].getAttribute('data-fc-fid')];
+    if (e) cells[i].textContent = e.file_count != null ? String(e.file_count) : (pending ? '…' : '—');
+  }
+}
+function applyCountsResult(fid, counts, done) {
+  var f = state.files;
+  var cur = f.stack[f.stack.length - 1];
+  if (!cur || cur.fid !== fid) return;
+  (f.entries || []).forEach(function (e) {
+    if (e.dir && Object.prototype.hasOwnProperty.call(counts || {}, e.fid)) {
+      e.file_count = counts[e.fid];
+    }
+  });
+  if (done) f.countsPendingFor = '';
+  var st = (f.sorts && f.sorts[fid]) || { key: 'name' };
+  if (done || st.key === 'file_count') {
+    // 正在按文件数排序或本批已结束需收尾占位符时才重排；保持窗口纵向滚动位置不变
+    var sy = window.scrollY || 0;
+    renderApp();
+    window.scrollTo(0, sy);
+  } else {
+    refreshFileCountCells();
+  }
+}
+// loadFileCounts 后台分批拉取文件数：每批 300ms 间隔，离开当前目录/切走页面立即停止后续批次。
+function loadFileCounts(fid, forceRefresh) {
+  var f = state.files;
+  var token = (f.countToken || 0) + 1;
+  f.countToken = token;
+  f.countsPendingFor = fid;
+  refreshFileCountCells();
+  var batch = 0;
+  function stopStep() {
+    if (token !== f.countToken) return;
+    f.countsPendingFor = '';
+    refreshFileCountCells();
+  }
+  function step() {
+    if (token !== f.countToken) return;
+    if (state.view !== 'files') { stopStep(); return; }
+    var cur = f.stack[f.stack.length - 1];
+    if (!cur || cur.fid !== fid) { stopStep(); return; }
+    batch++;
+    var url = '/api/files/file-counts?fid=' + encodeURIComponent(fid) + (batch === 1 && forceRefresh ? '&refresh=1' : '');
+    api('GET', url).then(function (res) {
+      if (token !== f.countToken || state.view !== 'files') return;
+      var c2 = f.stack[f.stack.length - 1];
+      if (!c2 || c2.fid !== fid) return;
+      var remaining = res.remaining || 0;
+      var stop = !!res.cooldown || remaining <= 0 || batch >= 60;
+      applyCountsResult(fid, res.counts || {}, stop);
+      if (stop) return;
+      setTimeout(step, 300);
+    }).catch(function () {
+      stopStep();
+    });
+  }
+  step();
 }
 
 // 重命名弹窗（文件夹 / 文件通用）
@@ -1943,7 +2033,7 @@ function handleAction(a, id, el, ev) {
       batchScrapeSelected(true);
       break;
     case 'files-refresh':
-      loadFiles(state.files.stack[state.files.stack.length - 1].fid);
+      loadFiles(state.files.stack[state.files.stack.length - 1].fid, true);
       toast('正在刷新目录…');
       break;
     case 'files-crumb': {

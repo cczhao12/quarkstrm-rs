@@ -36,6 +36,9 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, req: Request<Body>) ->
             qr_poll(&state, q.get("token").map(String::as_str).unwrap_or("")).await
         }
         (Method::GET, ["api", "files"]) => files(&state, &query_map(&req)).await,
+        (Method::GET, ["api", "files", "file-counts"]) => {
+            file_counts_batch(&state, &query_map(&req)).await
+        }
         (Method::POST, ["api", "files", "rename"]) => file_rename(&state, req).await,
         (Method::POST, ["api", "files", "delete"]) => files_delete(&state, req).await,
         (Method::POST, ["api", "libraries"]) => add_library(&state, req).await,
@@ -314,6 +317,18 @@ struct FileEntry {
     updated_at: i64,
     file_count: Option<usize>,
 }
+// ---- 网盘目录探测与「文件数」性能/风控策略 ----
+const PROBE_TTL: Duration = Duration::from_secs(300); // 子目录是否含视频的缓存：5 分钟
+const LEVEL2_TTL: Duration = Duration::from_secs(300); // 目录 level2 判定结果缓存：5 分钟
+const DIR_CHILDREN_TTL: Duration = Duration::from_secs(60); // 子目录 fid 列表内存缓存：60 秒（供分批补数复用，避免每批重拉父目录）
+const FILE_COUNT_TTL: Duration = Duration::from_secs(600); // 文件数新鲜期：10 分钟
+const FILE_COUNT_STALE_TTL: Duration = Duration::from_secs(1800); // 10–30 分钟旧值先展示，后台刷新
+const FILE_FAIL_SHORT_TTL: Duration = Duration::from_secs(45); // 普通失败冷却：45 秒（防重试风暴）
+const FILE_FAIL_LONG_TTL: Duration = Duration::from_secs(180); // 登录失效/风控限流冷却：180 秒
+const FILE_COUNT_BATCH_DEFAULT: usize = 12; // 每批最多处理的子文件夹数
+const FILE_COUNT_BATCH_MAX: usize = 16;
+const LEVEL2_MAX_PROBES: usize = 12; // level2 冷缓存时最多探测的未缓存子目录数
+
 async fn files(state: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
     let fid = q
         .get("fid")
@@ -344,79 +359,49 @@ async fn files(state: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
             .cmp(&a.dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+
+    // 缓存当前目录的子文件夹 fid 顺序（按名称排序后），供 /api/files/file-counts 分批查询零额外请求父目录复用。
+    let child_fids: Vec<String> = entries
+        .iter()
+        .filter(|e| e.dir)
+        .map(|e| e.fid.clone())
+        .collect();
+    {
+        let mut dc = state.dir_children.lock().unwrap();
+        if dc.len() >= 1000 {
+            dc.retain(|_, v| v.at.elapsed() < DIR_CHILDREN_TTL);
+        }
+        dc.insert(
+            fid.clone(),
+            super::DirChildrenEntry {
+                fids: child_fids,
+                at: Instant::now(),
+            },
+        );
+    }
+
     let probe_enabled = q.get("probe").map(String::as_str) != Some("0");
     let level2 = if probe_enabled {
-        is_level2(state, &entries).await
+        is_level2(state, &fid, &entries).await
     } else {
         false
     };
-    // 一级目录约定：当前目录直接放着视频文件，保留「大小」列；
-    // 二级（子文件夹直接含视频）及三级以上目录改为「文件数」列，由后端统计各子文件夹直接包含的文件数。
+    // 一级目录（直接含视频文件）保留「大小」列；
+    // 二级（子文件夹直接含视频）及三级以上目录显示「文件数」列。
+    // 关键：主列表请求绝不同步向夸克拉取子文件夹文件数！只填内存缓存（含 30 分钟内的旧值），
+    // 未命中项由前端在首屏渲染后异步调用 /api/files/file-counts 小批次、限流补齐。
     let has_direct_video = entries.iter().any(|e| !e.dir && e.is_video);
     if probe_enabled && !has_direct_video {
-        fill_dir_file_counts(state, &mut entries).await;
+        fill_cached_file_counts(state, &mut entries);
     }
     json_response(200, &json!({"fid":fid,"entries":entries,"level2":level2}))
 }
 
-async fn fill_dir_file_counts(state: &Arc<AppState>, entries: &mut [FileEntry]) {
-    use futures_util::StreamExt;
-
-    const TTL: Duration = Duration::from_secs(300);
-    const MAX_PROBE: usize = 64;
-    let mut to_fetch: Vec<String> = Vec::new();
-    for e in entries.iter_mut().filter(|e| e.dir) {
-        let cached = state.file_counts.lock().unwrap().get(&e.fid).and_then(|c| {
-            if c.at.elapsed() < TTL {
-                Some(c.file_count)
-            } else {
-                None
-            }
-        });
-        if let Some(cnt) = cached {
-            e.file_count = Some(cnt);
-        } else if to_fetch.len() < MAX_PROBE {
-            to_fetch.push(e.fid.clone());
-        }
-    }
-    if to_fetch.is_empty() {
-        return;
-    }
-    let fetched: Vec<(String, Option<usize>)> =
-        futures_util::stream::iter(to_fetch.into_iter().map(|child_fid| {
-            let st = state.clone();
-            async move {
-                let cnt = st
-                    .quark()
-                    .list(&child_fid)
-                    .await
-                    .ok()
-                    .map(|fs| fs.iter().filter(|f| f.file).count());
-                (child_fid, cnt)
-            }
-        }))
-        .buffer_unordered(4)
-        .collect()
-        .await;
-
-    let mut cache = state.file_counts.lock().unwrap();
-    if cache.len() >= 2000 {
-        cache.clear();
-    }
-    for (child_fid, cnt) in fetched {
-        if let Some(cnt) = cnt {
-            cache.insert(
-                child_fid,
-                super::FileCountEntry {
-                    file_count: cnt,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
+fn fill_cached_file_counts(state: &Arc<AppState>, entries: &mut [FileEntry]) {
+    let cache = state.file_counts.lock().unwrap();
     for e in entries.iter_mut().filter(|e| e.dir) {
         e.file_count = cache.get(&e.fid).and_then(|c| {
-            if c.at.elapsed() < TTL {
+            if c.at.elapsed() < FILE_COUNT_STALE_TTL {
                 Some(c.file_count)
             } else {
                 None
@@ -424,46 +409,423 @@ async fn fill_dir_file_counts(state: &Arc<AppState>, entries: &mut [FileEntry]) 
         });
     }
 }
-async fn is_level2(state: &Arc<AppState>, entries: &[FileEntry]) -> bool {
+
+fn fresh_probe(state: &AppState, fid: &str) -> Option<bool> {
+    state.probes.lock().unwrap().get(fid).and_then(|p| {
+        if p.at.elapsed() < PROBE_TTL {
+            Some(p.has_video)
+        } else {
+            None
+        }
+    })
+}
+
+fn cache_probe(state: &AppState, fid: &str, has_video: bool) {
+    state.probes.lock().unwrap().insert(
+        fid.to_string(),
+        super::ProbeEntry {
+            has_video,
+            at: Instant::now(),
+        },
+    );
+}
+
+/// 探测子目录是否直接含视频文件：
+/// - 先读 5 分钟缓存；失败不写缓存（避免一次网络抖动把目录误判为无视频长达 5 分钟）；
+/// - 先只拉第 1 页（100 条），命中视频或本页不满 100 条立即返回，不再把整个大目录全部分页拉下来；
+/// - 仅当第 1 页恰好满 100 条且未含视频（少见）才继续翻页，保证结果准确不漏判；
+/// - 全程持有共享 Semaphore（全局并发 ≤3），单请求间隔由 Client::wait_turn 统一节流。
+async fn probe_child_has_video(state: &Arc<AppState>, child_fid: &str) -> bool {
+    if let Some(has) = fresh_probe(state, child_fid) {
+        return has;
+    }
+    let Ok(_permit) = state.probe_sem.clone().acquire_owned().await else {
+        return false;
+    };
+    let first = match state.quark().list_page(child_fid, 1).await {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let has_in = |items: &[crate::quark::QFile]| {
+        items
+            .iter()
+            .any(|f| f.file && rename::is_video(&f.file_name))
+    };
+    if has_in(&first.0) {
+        cache_probe(state, child_fid, true);
+        return true;
+    }
+    let n0 = first.0.len();
+    if n0 < 100 || first.1.is_some_and(|t| n0 >= t) {
+        cache_probe(state, child_fid, false);
+        return false;
+    }
+    let mut seen = n0;
+    for page in 2..=100 {
+        match state.quark().list_page(child_fid, page).await {
+            Ok((items, total)) => {
+                if has_in(&items) {
+                    cache_probe(state, child_fid, true);
+                    return true;
+                }
+                let n = items.len();
+                seen += n;
+                if n < 100 || total.is_some_and(|t| seen >= t) {
+                    break;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    cache_probe(state, child_fid, false);
+    false
+}
+
+async fn is_level2(state: &Arc<AppState>, parent_fid: &str, entries: &[FileEntry]) -> bool {
     if entries.iter().any(|e| !e.dir && e.is_video) || !entries.iter().any(|e| e.dir) {
         return false;
     }
-    let mut probed = 0;
-    for e in entries.iter().filter(|e| e.dir) {
-        let cached = state.probes.lock().unwrap().get(&e.fid).and_then(|p| {
-            if p.at.elapsed() < Duration::from_secs(300) {
-                Some(p.has_video)
+    let cached_dir = state
+        .level2_cache
+        .lock()
+        .unwrap()
+        .get(parent_fid)
+        .and_then(|c| {
+            if c.at.elapsed() < LEVEL2_TTL {
+                Some(c.level2)
             } else {
                 None
             }
         });
-        let has = if let Some(h) = cached {
-            h
-        } else {
-            if probed >= 12 {
-                break;
+    if let Some(v) = cached_dir {
+        return v;
+    }
+    // 已知任一未过期缓存子目录含视频 → 直接判 true，零网络请求
+    if entries
+        .iter()
+        .filter(|e| e.dir)
+        .any(|e| fresh_probe(state, &e.fid) == Some(true))
+    {
+        state.level2_cache.lock().unwrap().insert(
+            parent_fid.to_string(),
+            super::Level2Entry {
+                level2: true,
+                at: Instant::now(),
+            },
+        );
+        return true;
+    }
+    let cands: Vec<String> = entries
+        .iter()
+        .filter(|e| e.dir && fresh_probe(state, &e.fid).is_none())
+        .take(LEVEL2_MAX_PROBES)
+        .map(|e| e.fid.clone())
+        .collect();
+
+    use futures_util::StreamExt;
+    // 并发 3 探测，任一子目录确认含视频即短路（未完成的请求立即取消，不再白跑剩余目录）
+    let found = futures_util::stream::iter(cands.into_iter().map(|cfid| {
+        let st = state.clone();
+        async move { probe_child_has_video(&st, &cfid).await }
+    }))
+    .buffer_unordered(3)
+    .any(futures_util::future::ready)
+    .await;
+    // 若因候选未取完（超 MAX_PROBES）而未找到，保持与原逻辑一致的保守判定（false），并缓存 5 分钟防反复探测
+    state.level2_cache.lock().unwrap().insert(
+        parent_fid.to_string(),
+        super::Level2Entry {
+            level2: found,
+            at: Instant::now(),
+        },
+    );
+    found
+}
+
+struct InflightGuard {
+    set: Arc<std::sync::Mutex<HashSet<String>>>,
+    fids: Vec<String>,
+}
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut s = self.set.lock().unwrap();
+        for f in &self.fids {
+            s.remove(f);
+        }
+    }
+}
+
+enum CountOutcome {
+    Ok(usize),
+    NormalFail,
+    RiskFail,
+    Skipped,
+}
+
+fn fail_ttl(long: bool) -> Duration {
+    if long {
+        FILE_FAIL_LONG_TTL
+    } else {
+        FILE_FAIL_SHORT_TTL
+    }
+}
+
+fn is_risk_or_auth(e: &QuarkError) -> bool {
+    match e {
+        QuarkError::NoCookie | QuarkError::Unauthorized => true,
+        QuarkError::Api {
+            status,
+            code,
+            message,
+        } => {
+            *status == 429
+                || *code == 429
+                || message.contains("频繁")
+                || message.contains("验证")
+                || message.contains("风险")
+                || message.to_ascii_lowercase().contains("too many")
+        }
+        QuarkError::Other(_) => false,
+    }
+}
+
+/// 统计单个子文件夹直接包含的文件数（`file == true`，不含子文件夹），按 100 条/页翻全以保准确。
+async fn count_child_files(state: &Arc<AppState>, child_fid: &str) -> Result<usize, QuarkError> {
+    let mut files_cnt = 0usize;
+    for page in 1..=100 {
+        let Ok(_permit) = state.probe_sem.clone().acquire_owned().await else {
+            return Err(QuarkError::Other("并发信号量已关闭".into()));
+        };
+        let (items, total) = state.quark().list_page(child_fid, page).await?;
+        let n = items.len();
+        files_cnt += items.iter().filter(|f| f.file).count();
+        if n < 100 || total.is_some_and(|t| page * 100 >= t) {
+            break;
+        }
+    }
+    Ok(files_cnt)
+}
+
+fn evict_file_counts_if_needed(state: &AppState) {
+    let mut cache = state.file_counts.lock().unwrap();
+    if cache.len() < 2000 {
+        return;
+    }
+    cache.retain(|_, c| c.at.elapsed() < FILE_COUNT_STALE_TTL);
+    if cache.len() >= 2000 {
+        let mut by_age: Vec<(String, Instant)> =
+            cache.iter().map(|(k, v)| (k.clone(), v.at)).collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        for (k, _) in by_age.into_iter().take(500) {
+            cache.remove(&k);
+        }
+    }
+}
+
+/// GET /api/files/file-counts?fid=...&refresh=1&limit=12
+/// 分批、低并发、去重、带失败冷却地返回子文件夹文件数：
+/// - 每批最多 limit（默认 12、上限 16）个未缓存子文件夹，2 路并发拉页，受全局 Semaphore(3) 与 Client 120ms 节流约束；
+/// - 已完成缓存（10 分钟内）直接随本批返回，前端一次拿到全部已知值；
+/// - 同一子文件夹正在其他批次/标签页统计中时本批不重复请求（inflight 单飞去重）；
+/// - 统计失败进入 45s 冷却（登录失效/429/风控关键词进入 180s 冷却并触发 risk_stop 跳过后续未发出的请求）；
+/// - 返回 remaining（仍需补查且不在冷却中的数量，风控中止时为 0）供前端判断是否继续拉下一批。
+async fn file_counts_batch(state: &Arc<AppState>, q: &HashMap<String, String>) -> Response {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fid = q
+        .get("fid")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "0".into());
+    let refresh = q.get("refresh").map(String::as_str) == Some("1");
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(FILE_COUNT_BATCH_DEFAULT)
+        .clamp(1, FILE_COUNT_BATCH_MAX);
+
+    // 优先用 60s 内缓存的子文件夹列表（主列表 /api/files 已写入），避免每批额外请求父目录列表
+    let all_fids: Vec<String> = {
+        let cached = state.dir_children.lock().unwrap().get(&fid).and_then(|c| {
+            if c.at.elapsed() < DIR_CHILDREN_TTL {
+                Some(c.fids.clone())
+            } else {
+                None
             }
-            probed += 1;
-            let has = state
-                .quark()
-                .list(&e.fid)
-                .await
-                .map(|fs| fs.iter().any(|f| f.file && rename::is_video(&f.file_name)))
-                .unwrap_or(false);
-            state.probes.lock().unwrap().insert(
-                e.fid.clone(),
-                super::ProbeEntry {
-                    has_video: has,
+        });
+        if let Some(v) = cached {
+            v
+        } else {
+            let files = match state.quark().list(&fid).await {
+                Ok(f) => f,
+                Err(e) => return quark_err(&e),
+            };
+            let mut dirs: Vec<(String, String)> = files
+                .into_iter()
+                .filter(|f| !f.file)
+                .map(|f| (f.file_name.to_lowercase(), f.fid))
+                .collect();
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            let fids: Vec<String> = dirs.into_iter().map(|(_, id)| id).collect();
+            let mut dc = state.dir_children.lock().unwrap();
+            if dc.len() >= 1000 {
+                dc.retain(|_, v| v.at.elapsed() < DIR_CHILDREN_TTL);
+            }
+            dc.insert(
+                fid.clone(),
+                super::DirChildrenEntry {
+                    fids: fids.clone(),
                     at: Instant::now(),
                 },
             );
-            has
-        };
-        if has {
-            return true;
+            fids
+        }
+    };
+    if all_fids.is_empty() {
+        return json_response(
+            200,
+            &json!({"fid": fid, "counts": {}, "remaining": 0, "cooldown": false}),
+        );
+    }
+
+    // 1) 汇总当前缓存中已有的值（10 分钟内新鲜值 + 30 分钟内旧值），让前端一次拿到所有已知数字
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    {
+        let cache = state.file_counts.lock().unwrap();
+        for cfid in &all_fids {
+            if let Some(c) = cache.get(cfid) {
+                if c.at.elapsed() < FILE_COUNT_STALE_TTL {
+                    counts.insert(cfid.clone(), c.file_count);
+                }
+            }
         }
     }
-    false
+
+    // 2) 选出本批真正需要拉取的子文件夹（排除 inflight、失败冷却期内、以及非强制刷新下的新鲜缓存）
+    let mut to_fetch: Vec<String> = {
+        let fail = state.file_count_fail.lock().unwrap();
+        let inflight = state.file_count_inflight.lock().unwrap();
+        let cache = state.file_counts.lock().unwrap();
+        all_fids
+            .iter()
+            .filter(|cfid| !inflight.contains(*cfid))
+            .filter(|cfid| {
+                !fail
+                    .get(*cfid)
+                    .is_some_and(|f| f.at.elapsed() < fail_ttl(f.long))
+            })
+            .filter(|cfid| {
+                refresh
+                    || cache
+                        .get(*cfid)
+                        .map(|c| c.at.elapsed() >= FILE_COUNT_TTL)
+                        .unwrap_or(true)
+            })
+            .take(limit)
+            .cloned()
+            .collect()
+    };
+    let mut risk_hit = false;
+    if !to_fetch.is_empty() {
+        let set_arc = state.file_count_inflight.clone();
+        {
+            let mut s = set_arc.lock().unwrap();
+            to_fetch.retain(|cfid| s.insert(cfid.clone()));
+        }
+        let _guard = InflightGuard {
+            set: set_arc,
+            fids: to_fetch.clone(),
+        };
+
+        let risk_stop = Arc::new(AtomicBool::new(false));
+        use futures_util::StreamExt;
+        let outcomes: Vec<(String, CountOutcome)> =
+            futures_util::stream::iter(to_fetch.iter().cloned().map(|cfid| {
+                let st = state.clone();
+                let stop = risk_stop.clone();
+                async move {
+                    if stop.load(Ordering::Relaxed) {
+                        return (cfid, CountOutcome::Skipped);
+                    }
+                    match count_child_files(&st, &cfid).await {
+                        Ok(n) => (cfid, CountOutcome::Ok(n)),
+                        Err(e) if is_risk_or_auth(&e) => {
+                            stop.store(true, Ordering::Relaxed);
+                            (cfid, CountOutcome::RiskFail)
+                        }
+                        Err(_) => (cfid, CountOutcome::NormalFail),
+                    }
+                }
+            }))
+            .buffer_unordered(2)
+            .collect()
+            .await;
+        drop(_guard);
+
+        evict_file_counts_if_needed(state);
+        risk_hit = risk_stop.load(Ordering::Relaxed);
+        let mut cache = state.file_counts.lock().unwrap();
+        let mut fail = state.file_count_fail.lock().unwrap();
+        for (cfid, outcome) in outcomes {
+            match outcome {
+                CountOutcome::Ok(n) => {
+                    cache.insert(
+                        cfid.clone(),
+                        super::FileCountEntry {
+                            file_count: n,
+                            at: Instant::now(),
+                        },
+                    );
+                    fail.remove(&cfid);
+                    counts.insert(cfid, n);
+                }
+                CountOutcome::NormalFail => {
+                    fail.insert(
+                        cfid,
+                        super::FileFailEntry {
+                            at: Instant::now(),
+                            long: false,
+                        },
+                    );
+                }
+                CountOutcome::RiskFail => {
+                    fail.insert(
+                        cfid,
+                        super::FileFailEntry {
+                            at: Instant::now(),
+                            long: true,
+                        },
+                    );
+                }
+                CountOutcome::Skipped => {}
+            }
+        }
+    }
+
+    // 仍需补查且不在冷却期内的数量（风控/登录失效中止时为 0，前端停止自动重试）
+    let remaining = if risk_hit {
+        0
+    } else {
+        let fail = state.file_count_fail.lock().unwrap();
+        let cache = state.file_counts.lock().unwrap();
+        all_fids
+            .iter()
+            .filter(|cfid| {
+                cache
+                    .get(*cfid)
+                    .is_none_or(|c| c.at.elapsed() >= FILE_COUNT_TTL)
+            })
+            .filter(|cfid| {
+                !fail
+                    .get(*cfid)
+                    .is_some_and(|f| f.at.elapsed() < fail_ttl(f.long))
+            })
+            .count()
+    };
+    json_response(
+        200,
+        &json!({"fid": fid, "counts": counts, "remaining": remaining, "cooldown": risk_hit}),
+    )
 }
 
 async fn file_rename(state: &Arc<AppState>, req: Request<Body>) -> Response {

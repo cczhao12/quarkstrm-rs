@@ -435,30 +435,45 @@ impl Client {
         })
     }
 
-    pub async fn list(&self, dir_fid: &str) -> QResult<Vec<QFile>> {
+    /// 拉取单页目录列表（每页 100 条）。返回 (本页条目, 上游 data.total 总条目数（若有）)。
+    pub async fn list_page(
+        &self,
+        dir_fid: &str,
+        page: usize,
+    ) -> QResult<(Vec<QFile>, Option<usize>)> {
         let dir = if dir_fid.is_empty() { "0" } else { dir_fid };
+        let page = page.max(1);
+        let q = vec![
+            ("pdir_fid".into(), dir.into()),
+            ("_page".into(), page.to_string()),
+            ("_size".into(), "100".into()),
+            ("_fetch_total".into(), "1".into()),
+            ("_fetch_sub_dirs".into(), "0".into()),
+            ("_sort".into(), "file_type:asc,updated_at:desc".into()),
+            ("fetch_all_file".into(), "1".into()),
+            ("fetch_risk_file_name".into(), "1".into()),
+        ];
+        let data = self.do_api(Method::GET, "/file/sort", &q, None).await?;
+        let mut list: Vec<QFile> =
+            serde_json::from_value(data.get("list").cloned().unwrap_or(Value::Array(vec![])))
+                .map_err(|e| QuarkError::Other(format!("解析目录列表失败: {e}")))?;
+        for f in &mut list {
+            f.file_name = html_escape::decode_html_entities(&f.file_name).into_owned();
+        }
+        let total = data
+            .get("total")
+            .and_then(Value::as_u64)
+            .map(|t| t as usize);
+        Ok((list, total))
+    }
+
+    pub async fn list(&self, dir_fid: &str) -> QResult<Vec<QFile>> {
         let mut out = Vec::new();
         for page in 1..=500 {
-            let q = vec![
-                ("pdir_fid".into(), dir.into()),
-                ("_page".into(), page.to_string()),
-                ("_size".into(), "100".into()),
-                ("_fetch_total".into(), "1".into()),
-                ("_fetch_sub_dirs".into(), "0".into()),
-                ("_sort".into(), "file_type:asc,updated_at:desc".into()),
-                ("fetch_all_file".into(), "1".into()),
-                ("fetch_risk_file_name".into(), "1".into()),
-            ];
-            let data = self.do_api(Method::GET, "/file/sort", &q, None).await?;
-            let mut list: Vec<QFile> =
-                serde_json::from_value(data.get("list").cloned().unwrap_or(Value::Array(vec![])))
-                    .map_err(|e| QuarkError::Other(format!("解析目录列表失败: {e}")))?;
+            let (list, total) = self.list_page(dir_fid, page).await?;
             let n = list.len();
-            for f in &mut list {
-                f.file_name = html_escape::decode_html_entities(&f.file_name).into_owned();
-            }
             out.extend(list);
-            if n < 100 {
+            if n < 100 || total.is_some_and(|t| out.len() >= t) {
                 break;
             }
         }

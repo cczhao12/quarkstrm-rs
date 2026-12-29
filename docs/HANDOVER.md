@@ -4,7 +4,7 @@
 
 - 源仓库：原 Go 仓库 `cczhao12/quarkstrm`（公开远端已不可见，旧 Go 版代码/交接书已按用户要求清理，本仓库独立维护）。
 - 目标仓库：`https://github.com/cczhao12/quarkstrm-rs`。
-- 版本号：Cargo 包版本 `0.1.37`（v0.1.36 调整网盘列表列显示规则；v0.1.37 按 Jellyfin 官方规范重构刮削 NFO、本地图片引用、覆盖合并与刮削目标展开）。二进制版本优先级：编译期环境变量 `QSTRM_VERSION` > `CARGO_PKG_VERSION`。
+- 版本号：Cargo 包版本 `0.1.38`（v0.1.36 调整网盘列表列显示规则；v0.1.37 按 Jellyfin 官方规范重构刮削 NFO、本地图片引用、覆盖合并与刮削目标展开，v0.1.37 镜像也已推 GHCR；v0.1.38 合并全部刮削改动并新增二级目录「文件数」非阻塞渐进加载与夸克风控限流优化，NAS 直接更新到 `0.1.38` / `latest` 即可一次拿到全部改动）。二进制版本优先级：编译期环境变量 `QSTRM_VERSION` > `CARGO_PKG_VERSION`。
 - 行为对齐与定向需求并行：UI 与明确业务规则按用户拍板执行并同步文档。
 - **发包边界（当前仅 Docker）**：只构建并发布 Docker 镜像 `ghcr.io/cczhao12/quarkstrm-rs:{latest,<version>}`，不再发布 Linux/Windows 独立二进制包，不打 `v*` 正式 tag、不发 GitHub Release。
   - 触发方式：修改 `.github/workflows/docker-only.yml`（含默认 `version`）后 push 到 `main` 自动触发；或 Actions 手动 `workflow_dispatch` 指定 `version`。
@@ -19,12 +19,14 @@
 - XML：xmltree 0.11。⚠️ **重要坑点**：`xmltree::Element::parse` 底层（xml-rs 默认配置）允许同一文档出现多个顶层元素，不报错而是返回第一个顶层元素——对早期无根 NFO（`<title>..</title><plot>..</plot>`）会返回 `<title>` 根。因此项目内统一使用 `scrape::nfo::parse_nfo_root(bytes)`（遍历 `Element::parse_all`，要求恰好 1 个顶层元素节点），禁止直接用 `Element::parse` 判定 NFO 合法性。
 - 持久化与加密：serde / serde_json、AES-256-GCM、HMAC-SHA256、subtle 常量时间比较。
 - 参数解析：clap（`src/main.rs::normalized_args` 将 `-port`、`-data`、`-strm` 单横线参数转成 `--`）。
-- 前端：无 npm 构建；`web/` 内 4 个文件（`index.html`、`app.js`、`style.css`、`vendor/qrcode.js`）通过 `include_bytes!` 内嵌（v0.1.36 改了 `app.js` 网盘列表列：`sortedFilesEntries` 支持 `file_count` 排序，`pageFiles` 按 `hasDirectVideo` 切换「大小」/「文件数」列）。`assets/logo.svg` 与 `assets/logo.png` 通过 `include_bytes!` 内嵌。
+- 前端：无 npm 构建；`web/` 内 4 个文件（`index.html`、`app.js`、`style.css`、`vendor/qrcode.js`）通过 `include_bytes!` 内嵌（v0.1.36 改了 `app.js` 网盘列表列：`sortedFilesEntries` 支持 `file_count` 排序，`pageFiles` 按 `hasDirectVideo` 切换「大小」/「文件数」列；v0.1.38 在 `app.js` 实现非阻塞文件数补齐：`loadFiles(fid, refreshCounts)` 带 `reqSeq` 防旧响应覆盖新目录、`countToken` 作废上一目录补数循环；首屏渲染后调 `loadFileCounts(fid, forceRefresh)` 循环请求 `/api/files/file-counts`，批次间隔 300ms，`batch===1 && forceRefresh` 时带 `refresh=1`；用 `td[data-fc-fid]` 原地更新文本不闪动、不丢勾选/滚动，仅在按 `file_count` 排序或批次全部结束时 `renderApp()` 并恢复 `window.scrollY`；离开当前目录、切出 `files` 视图或 `cooldown=true` / `remaining<=0` / 超过 60 批即停止，切回 `files` 视图在 `hashchange` 自动续补；「刷新」按钮 `files-refresh` 调 `loadFiles(curFid, true)` 强制重算文件数；未返回数字的目录在统计中显示 `…`，结束后显示 `—`）。`assets/logo.svg` 与 `assets/logo.png` 通过 `include_bytes!` 内嵌。
 
 ## 3. 模块地图
 
 - `src/store.rs`：`Config`/`Library`/`ScrapeRecord`/`RenameBatch`/`TrailItem` 等结构；`config.json`、`state.json`、`renames.json` 与 AES-GCM Cookie 持久化。密钥文件 `secret.key`（32 字节随机，Unix 0600）。`ManifestEntry` 字段为 `fid / name / size / updated_at`（`name` 是网盘原始文件名，`fid` 为文件 ID）。
 - `src/quark/mod.rs`：夸克 API（account、file/sort、download、rename、delete、批量 delete）、Cookie 轮换与回写、CDN 重定向解析（HEAD 失败回退 `GET bytes=0-0` 探测）、扫码登录流程；实现 `strm::Lister`。
+  - `list_page(dir_fid, page) -> QResult<(Vec<QFile>, Option<usize>)>`（v0.1.38 新增）：只拉单页（`_size=100`），返回本页列表及 `data.total`（若上游返回）；`list(dir_fid)` 重构为循环调用 `list_page`（`n < 100` 或累计达到 `total` 即停），行为与旧版一致。
+  - `wait_turn()`：客户端全局 `throttle` 互斥锁保证所有 `do_request` 请求间隔 **≥120ms**，所有并发探测/补数天然受此全局限速约束，不能绕过。
 - `src/strm.rs`：`sanitize_segment`、`subtree_rel`、`safe_join`（先挂虚拟根 `/` 做 Clean，结果必须仍位于 root 内）、`sync_library` / `sync_subtree`（幂等跳过未变化 STRM、空目录清理、子树合并 manifest、批量消失熔断保护）。
 - `src/rename.rs`：剧名清理、`parse_episode_full(name) -> (season, ep, end_ep, matched)`（`parse_episode_pub` 为其包装，支持多集范围结束集 `end`）、`dir_season_number(name) -> Option<i32>`（支持 `S01`、`Season 2`、`第12季`/`第一季`（含中文数字）、`Specials`/`Season 0`/`S00` → `Some(0)`、长度 ≤2 的纯数字 `1..=99` 目录，其余返回 `None`）、`series_from_folder`、`format_name`、`build_plan`、`extension`。
 - `src/scrape/`：
@@ -43,8 +45,10 @@
       - 落盘文件：剧集根 `tvshow.nfo`（末尾用完整数据一次写出，`runtime` 用匹配剧集正片长均值回填）、`poster.jpg`、`fanart.jpg`、`logo.png`；各匹配季的非空 `dir_rel` 目录写 `season.nfo` 与季 `poster.jpg`；单集 `<stem>.nfo` 与 `<stem>-thumb.jpg`（`stem` 为 STRM 文件 stem）。`out.message` 汇总写入/跳过数、未匹配本地文件示例（前 3 个）与 `season_details` 失败季号。
     - `scrape_movie`：年份搜索无结果时去年份重试；`fill_movie_from_en` 补英文 overview/tagline/海报/背景/images/videos/`english_title`/`belongs_to_collection`（`fill_tv_from_en` 同样补海报/背景/images 与季 `poster_path`）；`find_movie_files` 取目录内直接视频（>1 时过滤 sample/trailer/预告片），为每个电影文件写 `<stem>.nfo`、`<stem>-poster.jpg`、`<stem>-fanart.jpg`，文件夹写一次 `logo.png`，NFO 优先引用本地图片。
 - `src/server/`：
-  - `mod.rs`：中间件 CSRF（非 GET/HEAD/OPTIONS `/api/` 校验 `X-Requested-With: quarkstrm`）与安全响应头、静态资源内嵌、链接缓存、播放会话区间合并与 `begin_play` / `PlayGuard` 进度回调。
-  - `api.rs`：全部业务 API、配置部分更新校验、Cookie 临时客户端验证、`ensureBaseURL`、STRM 扫描、重命名与撤销、Jellyfin 通知。`/api/files` 的 `level2` 与 `file_count` 规则同 v0.1.36（一级目录直接含视频显示大小；非一级目录显示子文件夹内直接文件个数 `file_count`，不含子文件夹；缓存 5 分钟上限 2000、并发 4、单请求最多补查 64 个，`probe=0` 跳过）。
+  - `mod.rs`：中间件 CSRF（非 GET/HEAD/OPTIONS `/api/` 校验 `X-Requested-With: quarkstrm`）与安全响应头、静态资源内嵌、链接缓存、播放会话区间合并与 `begin_play` / `PlayGuard` 进度回调。`AppState` 缓存与限流字段：`probes`（子目录 `has_video`，TTL 300s）、`level2_cache`（目录 `level2` 结果，TTL 300s）、`dir_children`（目录子文件夹 fid 有序列表，TTL 60s）、`file_counts`（文件数缓存，新鲜 TTL 600s / 旧值展示上限 1800s）、`file_count_inflight: Arc<Mutex<HashSet<String>>>`（文件数统计单飞去重）、`file_count_fail: Mutex<HashMap<String, FileFailEntry>>`（失败冷却，`long` 决定 45s / 180s）、`probe_sem: Arc<tokio::sync::Semaphore>`（容量 3，子目录探测与文件数统计共享并发上限）。
+  - `api.rs`：全部业务 API、配置部分更新校验、Cookie 临时客户端验证、`ensureBaseURL`、STRM 扫描、重命名与撤销、Jellyfin 通知。
+    - `/api/files`（GET）：拉当前目录列表并排序、写 `dir_children` 缓存；`probe != 0` 时调 `is_level2`（`level2_cache` 命中直返；已知 `probes` 有含视频子目录直判 true 零请求；否则最多 12 个未缓存子目录用 `buffer_unordered(3)` + `StreamExt::any` 并发短路径探测，`probe_child_has_video` 先只拉第 1 页、找到视频或页不满即停，第 1 页满 100 无视频才继续翻页；探测失败不写 `probes` 缓存；一旦找到含视频立即短路取消其余在途/节流排队请求）。非一级目录（无直接视频）只调 `fill_cached_file_counts` 填内存缓存（含 10–30 分钟旧值），**绝不在主请求里同步拉子文件夹文件数**；`probe=0` 完全跳过探测与缓存填充（`file_count` 全为 `null`）。
+    - `/api/files/file-counts`（GET，v0.1.38 新增）：参数 `fid`（默认 `0`）、`refresh=1`（强制刷新，不受 10 分钟新鲜缓存跳过限制）、`limit`（默认 12，夹取 1..=16）。子文件夹列表优先取 60s `dir_children` 缓存（无缓存才 `list(fid)` 一次并回写）；返回 `counts` 始终包含所有缓存中 30 分钟内的值（含本次新统计出的值）；拉取条件排除 inflight 中、失败冷却期内的项，普通模式只选缺失或超过 10 分钟的项，最多 `limit` 个；用 RAII `InflightGuard` 注册 `file_count_inflight`（客户端断连/axum future drop 也自动清理），`buffer_unordered(2)` 并发统计，每个分页请求持 `probe_sem` permit；`count_child_files` 按页统计 `f.file` 数量（不含子文件夹），`n < 100` 或 `page*100 >= total` 停页（上限 100 页）。失败分类：`is_risk_or_auth`（NoCookie / Unauthorized / status 或 code 429 / message 含「频繁」「验证」「风险」「too many」）记入 180s 冷却并置共享 `risk_stop: AtomicBool` 让尚未发出的同批任务直接返回 `Skipped`（不写失败缓存）；普通失败记 45s 冷却。响应 `{"fid", "counts", "remaining", "cooldown"}`：`remaining` 为仍无 10 分钟新鲜缓存且不在冷却期内的子目录数，`cooldown=true`（发生风控/登录失效）时恒为 `0` 以终止前端自动循环。`file_counts` 超 2000 条先淘汰过期再淘汰最旧 500 条，不再 `clear()`。
   - `scrape_jobs.rs`：刮削任务队列与互斥（409）、TMDB Key 预检（412）与 404/400 预检顺序。
     - `run_job`：`opt.force_overwrite` 使用真实 `job.force`（修复旧代码恒写 `false`）；先 `expand_targets` 把 `target_keys` 每个基准 key 展开为具体刮削目标 `(ck, lib)` 去重后执行；`job.force` 时对具体 `key` 及未覆盖基准 `bk` 各执行一次 `cleanup_record_files`；`manual_id` / `qtext` 在具体 key 的 `prev` 为空时回退 `root_prev`（`job.only_key` 旧记录），避免手动指定 TMDB ID 在目录展开后丢失。
     - `target_keys` / `expand_targets`：`job.only_key` 为空且库根直接含 STRM 时返回库根 `sub` 交由 `expand_targets` 展开。`expand_targets` 规则：末尾段是季目录名且含父路径 → 递归上溯父目录；无子目录 → `[key]`；存在季命名子目录 → 保持 `[key]` 不拆季；直接 STRM 含集数标记 → 保持 `[key]`；纯容器（直接 STRM 数 0）或「库根且无季子目录」→ 递归展开各含 STRM 子目录（空结果兜底 `[key]`）；其余保持 `[key]`。
@@ -52,16 +56,20 @@
     - `LocalLister::fill_map`：`.strm` 虚拟 `file_name` 改为 `{本地磁盘 .strm stem}{网盘原始扩展名}`（无 manifest 时 `{local_stem}.mkv`），保证 NFO `<stem>.nfo` / `<stem>-thumb.jpg` 与磁盘 STRM 文件名完全一致，不再用云端含特殊字符/超长 `m.name` 做 stem。`ScrapeRecord.files` 相对 `rec.key`；`cleanup_record_files` 只删除记录内带 `generated by QuarkStrm` 标记的 NFO（非 QS 标记文件不会被清理误删，覆盖模式则通过 `write_nfo` 直接重写覆盖）。
   - `stream.rs`：302、HEAD/GET 直连与分块代理、严格封闭 Range、慢连接/空闲中断续传、Retry-After 退避、默认 `QSTRM_STREAM_PARALLEL=1` 顺序自适应块（初始 4MiB、范围 2–16MiB）+ 可选 `QSTRM_STREAM_PARALLEL>1` 批次预取。
 
-## 4. 已完成验证（Windows MSVC，v0.1.37 本地实测）
+## 4. 已完成验证（Windows MSVC，v0.1.38 本地实测）
 
 - `cargo fmt --all -- --check`：通过。
 - `cargo clippy --all-targets --locked -- -D warnings`：零警告通过。
-- `cargo test --locked`：**20 个单元测试 + 1 个完整 HTTP 集成测试 `tests/integration.rs` 全部通过**。v0.1.37 新增/覆盖重点：
-  - 4 种 NFO 构建器均通过严格单根 XML 解析与根节点名断言，ID/trailer（解析反转义后核对 Kodi URL）/country/无 `<runtime>0</runtime>`/本地图片引用断言；
-  - 非覆盖合并保留手改并补多值/演员角色、无根旧 NFO 被整份替换为合法单根 NFO、非覆盖下无根自有 NFO 落盘重写为 `<episodedetails>`、覆盖模式重写非 QS（TMM）NFO 并保留 `<dateadded>`；
-  - `第 1 集` / `Episode 12` 占位标题识别；目录季号 `dir_season_number` 各变体；
-  - 跨季匹配隔离（S01 文件不会配到 S02）、显式 SxxEyy 与特辑/季目录处理、英文兜底与翻译填充、电影英文兜底与 `images` 海报兜底；
-  - `expand_targets` 容器/季目录展开规则、`LocalLister` 使用磁盘 STRM stem + 原扩展名与 `detect_movie` 判定。
+- `node --check web/app.js`：JS 语法检查通过。
+- `cargo test --locked`：**20 个单元测试 + 1 个完整 HTTP 集成测试 `tests/integration.rs` 全部通过**。
+  - 刮削相关覆盖：4 种 NFO 构建器严格单根 XML 与字段/trailer 反转义断言、本地图引用、非覆盖补缺合并、无根旧 NFO 整份替换、覆盖模式覆盖 TMM NFO 并保留 `dateadded`、占位标题、目录季号、跨季隔离、英文兜底与翻译、电影兜底、`expand_targets` 与 `LocalLister` stem/类型判定。
+  - 文件数与风控覆盖（mock `/file/sort` 已升级为支持 `_page`/`_size` 真实切片分页并记录请求日志 `sort_calls`）：
+    - `/api/files` 冷缓存返回 `file_count=null` 不阻塞，`level2=true`；调 `/api/files/file-counts` 后返回精确 counts 且主请求再次读取时能带出缓存；
+    - 120 条大目录 `d_big` 在 `level2` 探测中**只请求 1 页**（`sort_count("d_big")==1`），而 `file-counts` 能翻全两页得出精确 `120`；`d_small`（3 文件 + 1 子目录）统计结果为 `3`（不含子文件夹）；
+    - `limit=1` 小批次第一次 `remaining=1`、第二次带出全部值且 `remaining=0`；
+    - 10 分钟缓存新鲜期内重复请求 `file-counts` **0 新增** `/file/sort` 请求；重复进入已缓存 `level2` 目录只拉主目录自身 1 次列表、**0 子目录探测**；
+    - 子目录返回 `code=429` 时 `/api/files` 仍 200 且 `level2=true`；`file-counts` 返回 `cooldown=true`、`remaining=0`，冷却期内重复请求不再向 429 子目录发起任何请求（`sort_count` 不变）。
+- v0.1.37 云端 `docker-only` run `52555469376` 已 `success`，GHCR `:0.1.37` manifest 匿名拉取核验 HTTP 200（仅作中间版本，合并发包用 `0.1.38`）。
 
 ## 5. 环境变量与运行参数
 
@@ -79,3 +87,9 @@
 6. **跨平台路径**：`Store::set_strm_dir` 用当前 OS `Path::is_absolute()` 判断，Windows 下不接收 Linux 风格 `/strm2`（无盘符）为绝对路径；Linux/NAS 上 `/vol1/...` 正常。
 7. **构建环境**：本机无 Docker/WSL，Dockerfile 由 GitHub Actions `docker-only.yml` 云端原生构建（Alpine musl + `build-base` 编译 `ring`），本地验证用 Windows MSVC（VS2022 BuildTools）。
 8. **非目标**：不要引入 OpenSSL；不要恢复发布 Linux/Windows 独立二进制包、`v*` 正式 tag 或 GitHub Release。
+9. **文件数列已知边界（v0.1.38）**：
+   - 文件数统计口径仍是「子文件夹内直接包含的文件数（`file==true`，不含子文件夹）」。为了精确数文件，单个子文件夹仍需翻完所有分页（100 条/页）——但由于放到主请求之外、2 路并发 + 全局 120ms 节流 + 每批最多 12 个 + 批间隔 300ms，统计会在后台几十秒内平滑填完，主页面始终秒开。
+   - 夸克 `/file/sort` 未使用未经验证的 `file_type` 过滤参数（避免参数不支持导致结果失真）；分页终止优先用 `data.total` 上界 + `n < 100`。
+   - 缓存新鲜期 10 分钟内，网盘里手动增删文件不会立即反映在文件数上（旧值最长展示 30 分钟后台刷新）；点右上角「刷新」立即强制重算（`refresh=1`）。
+   - 用户正在按「文件数」排序时，每批数字回填后列表会重排一次（保留窗口纵向滚动位置）；按名称/修改时间排序时只原地改单元格文字，不重排不闪动。
+   - 不要改回在 `/api/files` 里同步 `await` 文件数统计（那正是 v0.1.36 首屏慢的根源）。

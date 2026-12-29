@@ -11,7 +11,7 @@ use axum::{
 use hmac::{Hmac, Mac};
 use serde_json::json;
 use sha2::Sha256;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, atomic::AtomicBool};
 use std::time::{Duration, Instant};
@@ -51,9 +51,22 @@ struct ProbeEntry {
     has_video: bool,
     at: Instant,
 }
+struct Level2Entry {
+    level2: bool,
+    at: Instant,
+}
+struct DirChildrenEntry {
+    fids: Vec<String>,
+    at: Instant,
+}
 struct FileCountEntry {
     file_count: usize,
     at: Instant,
+}
+struct FileFailEntry {
+    at: Instant,
+    /// true = 登录失效/限流风控类失败（冷却 180s）；false = 普通失败（冷却 45s）
+    long: bool,
 }
 pub struct PendingScrape {
     pub libs: Vec<crate::store::Library>,
@@ -69,7 +82,12 @@ pub struct AppState {
     pub links: Mutex<HashMap<String, LinkEntry>>,
     plays: Mutex<HashMap<String, Arc<Mutex<PlaySession>>>>,
     probes: Mutex<HashMap<String, ProbeEntry>>,
+    level2_cache: Mutex<HashMap<String, Level2Entry>>,
+    dir_children: Mutex<HashMap<String, DirChildrenEntry>>,
     file_counts: Mutex<HashMap<String, FileCountEntry>>,
+    file_count_inflight: Arc<Mutex<HashSet<String>>>,
+    file_count_fail: Mutex<HashMap<String, FileFailEntry>>,
+    probe_sem: Arc<tokio::sync::Semaphore>,
     pub syncing: AtomicBool,
     pub sync_mu: Arc<tokio::sync::Mutex<()>>,
     pub scrape_mu: Arc<tokio::sync::Mutex<()>>,
@@ -122,7 +140,12 @@ impl AppState {
             links: Mutex::new(HashMap::new()),
             plays: Mutex::new(HashMap::new()),
             probes: Mutex::new(HashMap::new()),
+            level2_cache: Mutex::new(HashMap::new()),
+            dir_children: Mutex::new(HashMap::new()),
             file_counts: Mutex::new(HashMap::new()),
+            file_count_inflight: Arc::new(Mutex::new(HashSet::new())),
+            file_count_fail: Mutex::new(HashMap::new()),
+            probe_sem: Arc::new(tokio::sync::Semaphore::new(3)),
             syncing: AtomicBool::new(false),
             sync_mu: Arc::new(tokio::sync::Mutex::new(())),
             scrape_mu: Arc::new(tokio::sync::Mutex::new(())),
