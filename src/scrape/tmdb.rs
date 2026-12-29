@@ -162,6 +162,7 @@ impl Tmdb {
             lang,
         )
         .await
+        .map(ensure_external_tmdb_id)
     }
     pub async fn season_details(&self, id: i64, season: i32) -> Result<Value> {
         self.season_details_in(id, season, "zh-CN").await
@@ -202,7 +203,23 @@ impl Tmdb {
             lang,
         )
         .await
+        .map(ensure_external_tmdb_id)
     }
+}
+
+fn ensure_external_tmdb_id(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        let id = obj.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if id > 0 {
+            let ext = obj
+                .entry("external_ids")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(eo) = ext.as_object_mut() {
+                eo.entry("tmdb_id").or_insert_with(|| serde_json::json!(id));
+            }
+        }
+    }
+    v
 }
 
 pub fn parse_translations(ex: &Value) -> Vec<Value> {

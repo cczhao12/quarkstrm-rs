@@ -361,7 +361,7 @@ pub fn series_from_folder(folder: &str) -> (String, i32) {
     (title, season)
 }
 
-pub fn parse_episode_pub(name: &str) -> (i32, i32, bool) {
+pub fn parse_episode_full(name: &str) -> (i32, i32, i32, bool) {
     let b = base_name(name);
     let stem = if is_video(b) {
         &b[..b.len() - extension(b).len()]
@@ -369,9 +369,52 @@ pub fn parse_episode_pub(name: &str) -> (i32, i32, bool) {
         b
     };
     match parse_episode(stem) {
-        Some(i) => (i.season, i.ep, true),
-        None => (0, 0, false),
+        Some(i) => (i.season, i.ep, i.end, true),
+        None => (0, 0, 0, false),
     }
+}
+
+pub fn parse_episode_pub(name: &str) -> (i32, i32, bool) {
+    let (s, e, _, ok) = parse_episode_full(name);
+    (s, e, ok)
+}
+
+/// 从目录名推断季号：支持 S01、Season 1、第1季、第一季、纯数字目录(1..=99)、Specials/Season 0(返回 Some(0))。
+pub fn dir_season_number(name: &str) -> Option<i32> {
+    let t = name.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let low = t.to_ascii_lowercase();
+    if low == "specials" || low == "special" || low == "sp" {
+        return Some(0);
+    }
+    if Regex::new(r"(?i)^(?:s|season)[ ._-]*0{1,2}$")
+        .unwrap()
+        .is_match(t)
+    {
+        return Some(0);
+    }
+    if let Some(c) = Regex::new(r"^第\s*([0-9零〇一二两三四五六七八九十]+)\s*季$")
+        .unwrap()
+        .captures(t)
+    {
+        if let Some(n) = parse_number(&c[1]).filter(|n| *n >= 0 && *n < 100) {
+            return Some(n);
+        }
+    }
+    let (_, n) = season_from_name(t);
+    if n > 0 {
+        return Some(n);
+    }
+    if t.len() <= 2 && t.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(v) = t.parse::<i32>() {
+            if (1..=99).contains(&v) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 pub fn has_episode_marker(name: &str) -> bool {
     let b = base_name(name);
@@ -526,7 +569,21 @@ mod tests {
         );
         assert_eq!(p.items[0].new_name, "庆余年.S02E01.mp4");
         assert_eq!(parse_episode_pub("Show.S01E01-E02.mkv"), (1, 1, true));
+        assert_eq!(parse_episode_full("Show.S01E01-E02.mkv"), (1, 1, 2, true));
         assert!(has_episode_marker("第12集.mp4"));
         assert!(!has_episode_marker("Movie.2024.1080p.mkv"));
+    }
+
+    #[test]
+    fn dir_season_variants() {
+        assert_eq!(dir_season_number("S01"), Some(1));
+        assert_eq!(dir_season_number("Season 2"), Some(2));
+        assert_eq!(dir_season_number("第一季"), Some(1));
+        assert_eq!(dir_season_number("第12季"), Some(12));
+        assert_eq!(dir_season_number("Specials"), Some(0));
+        assert_eq!(dir_season_number("Season 0"), Some(0));
+        assert_eq!(dir_season_number("01"), Some(1));
+        assert_eq!(dir_season_number("2024"), None);
+        assert_eq!(dir_season_number("花絮"), None);
     }
 }

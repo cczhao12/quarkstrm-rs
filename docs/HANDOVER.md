@@ -2,51 +2,80 @@
 
 ## 1. 目标与边界
 
-- 源仓库：原 Go 仓库 `cczhao12/quarkstrm`（公开远端已不可见，本仓库独立维护）。
+- 源仓库：原 Go 仓库 `cczhao12/quarkstrm`（公开远端已不可见，旧 Go 版代码/交接书已按用户要求清理，本仓库独立维护）。
 - 目标仓库：`https://github.com/cczhao12/quarkstrm-rs`。
-- 版本号：Cargo 包版本 `0.1.36`（v0.1.36 起调整网盘列表列显示规则）。二进制版本优先级：编译期环境变量 `QSTRM_VERSION` > `CARGO_PKG_VERSION`。
-- 行为对齐优先，不擅自做架构产品化重设计；用户明确提出的 UI 调整按需求实施并同步文档。
-- **发包边界**：代码推送与发包严格解耦。普通代码改动 push `main` 只跑 CI 与二进制 artifact，不推镜像、不发 Release；更新 NAS 用 GHCR 镜像时走 `docker-only.yml`（修改其默认 `version` 并推送至 `main` 或 `workflow_dispatch` 触发），只构建并推送 `:latest` 与 `:<version>` 镜像，取消 `build.yml` 二进制任务，不打正式 tag、不发 Release。
+- 版本号：Cargo 包版本 `0.1.37`（v0.1.36 调整网盘列表列显示规则；v0.1.37 按 Jellyfin 官方规范重构刮削 NFO、本地图片引用、覆盖合并与刮削目标展开）。二进制版本优先级：编译期环境变量 `QSTRM_VERSION` > `CARGO_PKG_VERSION`。
+- 行为对齐与定向需求并行：UI 与明确业务规则按用户拍板执行并同步文档。
+- **发包边界（当前仅 Docker）**：只构建并发布 Docker 镜像 `ghcr.io/cczhao12/quarkstrm-rs:{latest,<version>}`，不再发布 Linux/Windows 独立二进制包，不打 `v*` 正式 tag、不发 GitHub Release。
+  - 触发方式：修改 `.github/workflows/docker-only.yml`（含默认 `version`）后 push 到 `main` 自动触发；或 Actions 手动 `workflow_dispatch` 指定 `version`。
+  - `docker-only.yml` 开头 Python 步骤会自动取消 `build.yml` 所有 in_progress / queued run（因此每次发版必须同步改 `docker-only.yml` 里的版本号，让本次 push 触发 `docker-only`）；构建 `linux/amd64` 推 `:latest` 与 `:<version>`；结尾匿名拉取 `latest` 与 `version` 的 GHCR manifest 并把结果写入 `DOCKER_REPORT.json` 强推到 `docker-report` 分支。
+  - 验收发版不能只看 Actions 绿勾，需核对 `docker-report` 分支 `DOCKER_REPORT.json`：`docker_build_outcome == "success"`、`tags.latest.http == 200`、`tags.<version>.http == 200`。
 
 ## 2. 技术栈
 
 - 运行时：Tokio（full）。
 - HTTP：axum 0.8（集中 `Router` + `/api/{*path}` 分发到 `server::api::dispatch`）。
 - HTTP 客户端：reqwest 0.12，`default-features = false` + `rustls-tls` + `stream/json/cookies/socks`。
+- XML：xmltree 0.11。⚠️ **重要坑点**：`xmltree::Element::parse` 底层（xml-rs 默认配置）允许同一文档出现多个顶层元素，不报错而是返回第一个顶层元素——对早期无根 NFO（`<title>..</title><plot>..</plot>`）会返回 `<title>` 根。因此项目内统一使用 `scrape::nfo::parse_nfo_root(bytes)`（遍历 `Element::parse_all`，要求恰好 1 个顶层元素节点），禁止直接用 `Element::parse` 判定 NFO 合法性。
 - 持久化与加密：serde / serde_json、AES-256-GCM、HMAC-SHA256、subtle 常量时间比较。
-- 参数解析：clap（`src/main.rs::normalized_args` 将原版 `-port`、`-data`、`-strm` 单横线参数转成 `--`）。
-- 前端：无 npm 构建；`web/` 内 4 个文件（`index.html`、`app.js`、`style.css`、`vendor/qrcode.js`）通过 `include_bytes!` 内嵌。初始从原版逐字节复制，后续按用户明确需求调整（v0.1.36 修改了 `app.js` 网盘列表列：`sortedFilesEntries` 支持 `file_count` 排序，`pageFiles` 按 `hasDirectVideo` 切换「大小」/「文件数」列）。`assets/logo.svg` 直接内嵌，`assets/logo.png` 通过 `include_bytes!("../../assets/logo.png")` 内嵌。
+- 参数解析：clap（`src/main.rs::normalized_args` 将 `-port`、`-data`、`-strm` 单横线参数转成 `--`）。
+- 前端：无 npm 构建；`web/` 内 4 个文件（`index.html`、`app.js`、`style.css`、`vendor/qrcode.js`）通过 `include_bytes!` 内嵌（v0.1.36 改了 `app.js` 网盘列表列：`sortedFilesEntries` 支持 `file_count` 排序，`pageFiles` 按 `hasDirectVideo` 切换「大小」/「文件数」列）。`assets/logo.svg` 与 `assets/logo.png` 通过 `include_bytes!` 内嵌。
 
 ## 3. 模块地图
 
-- `src/store.rs`：`Config`/`Library`/`ScrapeRecord`/`RenameBatch`/`TrailItem` 等结构；`config.json`、`state.json`、`renames.json` 与 AES-GCM Cookie 持久化。密钥文件 `secret.key`（32 字节随机，Unix 0600）。所有落盘写操作走原子替换或同步写保护。
+- `src/store.rs`：`Config`/`Library`/`ScrapeRecord`/`RenameBatch`/`TrailItem` 等结构；`config.json`、`state.json`、`renames.json` 与 AES-GCM Cookie 持久化。密钥文件 `secret.key`（32 字节随机，Unix 0600）。`ManifestEntry` 字段为 `fid / name / size / updated_at`（`name` 是网盘原始文件名，`fid` 为文件 ID）。
 - `src/quark/mod.rs`：夸克 API（account、file/sort、download、rename、delete、批量 delete）、Cookie 轮换与回写、CDN 重定向解析（HEAD 失败回退 `GET bytes=0-0` 探测）、扫码登录流程；实现 `strm::Lister`。
-- `src/strm.rs`：`sanitize_segment`、`subtree_rel`、`safe_join`（与 Go `SafeJoin` 同样先挂虚拟根 `/` 做 Clean，结果必须仍位于 root 内）、`sync_library` / `sync_subtree`（幂等跳过未变化 STRM、空目录清理、子树合并 manifest、批量消失熔断保护）。
-- `src/rename.rs`：剧名清理、季/集识别、`series_from_folder`、`format_name`、`build_plan`。
+- `src/strm.rs`：`sanitize_segment`、`subtree_rel`、`safe_join`（先挂虚拟根 `/` 做 Clean，结果必须仍位于 root 内）、`sync_library` / `sync_subtree`（幂等跳过未变化 STRM、空目录清理、子树合并 manifest、批量消失熔断保护）。
+- `src/rename.rs`：剧名清理、`parse_episode_full(name) -> (season, ep, end_ep, matched)`（`parse_episode_pub` 为其包装，支持多集范围结束集 `end`）、`dir_season_number(name) -> Option<i32>`（支持 `S01`、`Season 2`、`第12季`/`第一季`（含中文数字）、`Specials`/`Season 0`/`S00` → `Some(0)`、长度 ≤2 的纯数字 `1..=99` 目录，其余返回 `None`）、`series_from_folder`、`format_name`、`build_plan`、`extension`。
 - `src/scrape/`：
-  - `tmdb.rs`：TMDB search/details/season/episode extra/images 请求、图片下载（15MiB 上限）、代理配置与代理错误提示；`parse_translations` 兼容 translations/results 对象或数组结构。
-  - `nfo.rs`：tvshow / episode / movie NFO 构建、占位标题识别、`is_own_nfo` 标记校验、自有 NFO XML 合并（已有非空值与手改内容保留，空简介/runtime=0/占位标题可补，输出时保留标记）。
-  - `engine.rs`：候选与匹配、TV/Movie 刮削、en-US 详情/分季/单集补齐、translations 中文标题补齐（CN > SG > 空 > 其他）、剧照兜底、原子写入（`.qstrm-tmp` 后 rename）、图片不覆盖已存在文件。
+  - `tmdb.rs`：TMDB search/details/season/episode extra/images 请求、图片下载（15MiB 上限）、代理配置与代理错误提示；`parse_translations` 兼容 translations/results 对象或数组结构；`ensure_external_tmdb_id` 在 `tv_details_in` / `movie_details_in` 返回前把当前 `id` 写入 `external_ids.tmdb_id`（保证 NFO `<tmdbid>` / `<uniqueid type="tmdb">` 有值）。
+  - `nfo.rs`：
+    - 根节点与标记：`NFO_HEADER`（`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + `<!--generated by QuarkStrm v2-->`），内部 `wrap_nfo(root, body)` 统一包裹 `<tvshow>` / `<episodedetails>` / `<season>` / `<movie>`；`is_own_nfo` 校验 `"generated by QuarkStrm"`；`parse_nfo_root` 严格单根校验。
+    - 构建函数：保留原签名包装 `build_tvshow_nfo(d, now)`、`build_episode_nfo(d, season, ep, now)`、`build_movie_nfo(d, now)`（默认填 TMDB 远程图 URL）；推荐调用带本地图引用的 `build_tvshow_nfo_art(d, now, poster_ref, fanart_ref, logo_ref)`、`build_episode_nfo_art(d, season, ep, now, thumb_ref)`、`build_movie_nfo_art(d, now, poster_ref, fanart_ref, logo_ref)` 与 `build_season_nfo(sd, show_name, season_num, poster_ref, now)`；`poster_path_of` / `backdrop_path_of` 在主字段为空时从 `images.posters` / `images.backdrops` 兜底。
+    - ID 规则：TV `<id>` 仅 `tvdb_id > 0` 时写 TVDb id，`<uniqueid type="tmdb" default="true">` 为默认 ID，imdb/tvdb `default="false"`；单集不写数字 `<id>`，写 `<tmdbid>` + `<uniqueid type="tmdb" default="true">`；电影 `<id>` 写 imdbid（非空时）。
+    - 字段规则：预告片 Kodi `plugin://plugin.video.youtube/?action=play_video&videoid=<key>`；国家/地区优先 `production_countries[].name`（本地化名称），缺失回退 `origin_country` 37 国映射（电影同样改用 `production_countries`，修掉原来电影误用 `origin_country` 导致国家为空）；`runtime` 仅 >0 输出；TV 演员上限 50（`aggregate_credits` 不足用 `credits` 补）、导演纯文本 `<director>`、`<writer>`；单集 `<writer>`（Writing 类 job）、`guest_stars` 写 `<actor>`（上限 30）、`<mpaa>`（继承剧集分级）；电影 `<set>` 与 `<collectionnumber>`（`belongs_to_collection`）；`sorttitle`、`enddate`、`<releasedate>`；移除 `tvshow.nfo` 中多个 `season=` 的 `<thumb>`（保留 `namedseason`/`seasonplot` 兼容标签）。
+    - 合并与覆盖辅助：`is_placeholder_ep_title` 支持 `第1集` / `第 01 集` / `第1话` / `Episode 12`（大小写不敏感、允许空格）；`merge_own_nfo(existing, incoming)` 在非覆盖模式下合并自有 NFO（`MULTI_SIMPLE` 按文本去重追加，`uniqueid` 按 `type`、`thumb` 按 `aspect`、`actor` 按 `<name>` 补子字段、`fanart` 子 `<thumb>` 与 `ratings` 补缺，其余单值用 `need_fill` 仅补空值/占位标题/runtime=0；旧 NFO 非严格单根 XML 或根标签与 incoming 不同则返回完整替换 `Some((incoming.to_vec(), true))`）。
+  - `engine.rs`：
+    - `write_nfo(out_root, rel, content, force, merge)`：`force == true` 无条件整份重写任何已存在 NFO（含 TMM/非 QS 标记 NFO），并用 `preserve_dateadded` 保留旧 `<dateadded>`；`!force` 时仅当 `merge && is_own_nfo(old)` 走 `merge_own_nfo`（`None` 或无效 XML 重写为合法新 NFO），非 own 旧 NFO 非覆盖返回 `Ok(false)` 跳过。写盘走 `atomic_write`（`.qstrm-tmp` 临时文件 rename）。
+    - `save_image(..., force)` 契约：返回 `Ok` 表示**本地图片已就绪**（本次写入成功、非 force 本地已存在、或本次下载/写入失败但本地已有可用旧图），`Err` 表示本地无可用图。调用方据 `is_ok()` 决定 NFO 里写本地文件名还是远程 URL 兜底。
+    - `scrape_tv`：`collect_ep_files` 收集本地 `EpFile`（`rel` 各段经 `safe_seg` sanitize、与磁盘 `.strm` 目录一致；含 `sxe_season` / `dir_season` / `ep` / `end`）；目标季 = TMDB `seasons` ∪ 本地季号，只拉本地有候选文件的季详情（S00 仅在有本地特辑文件时拉且排最后）；`ep_eff_season` 优先级 `sxe_season` > `dir_season` > `fallback_season`（默认优先第 1 季，否则最小正季号），严格不跨季串配；支持 `ep..=end` 多集匹配，多集合并文件只在 `ep_num == f.ep` 写一次 NFO/剧照。
+      - 翻译/英文兜底：单集为占位标题或 overview 为空时调 `episode_extra` → `apply_ep_translations`（中文标题 zh-CN > zh-SG > 其他中文变体；overview 补 translations）；标题仍占位时用 `en_name` 替换，再空才落 `第 {ep_num} 集`。
+      - 落盘文件：剧集根 `tvshow.nfo`（末尾用完整数据一次写出，`runtime` 用匹配剧集正片长均值回填）、`poster.jpg`、`fanart.jpg`、`logo.png`；各匹配季的非空 `dir_rel` 目录写 `season.nfo` 与季 `poster.jpg`；单集 `<stem>.nfo` 与 `<stem>-thumb.jpg`（`stem` 为 STRM 文件 stem）。`out.message` 汇总写入/跳过数、未匹配本地文件示例（前 3 个）与 `season_details` 失败季号。
+    - `scrape_movie`：年份搜索无结果时去年份重试；`fill_movie_from_en` 补英文 overview/tagline/海报/背景/images/videos/`english_title`/`belongs_to_collection`（`fill_tv_from_en` 同样补海报/背景/images 与季 `poster_path`）；`find_movie_files` 取目录内直接视频（>1 时过滤 sample/trailer/预告片），为每个电影文件写 `<stem>.nfo`、`<stem>-poster.jpg`、`<stem>-fanart.jpg`，文件夹写一次 `logo.png`，NFO 优先引用本地图片。
 - `src/server/`：
   - `mod.rs`：中间件 CSRF（非 GET/HEAD/OPTIONS `/api/` 校验 `X-Requested-With: quarkstrm`）与安全响应头、静态资源内嵌、链接缓存、播放会话区间合并与 `begin_play` / `PlayGuard` 进度回调。
-  - `api.rs`：全部业务 API、配置部分更新校验、Cookie 临时客户端验证成功后才替换全局会话、`ensureBaseURL`（未设置 `public_base_url` 时按请求推断并保存）、STRM 扫描、重命名与撤销、Jellyfin 通知配置校验。`/api/files` 返回 `level2` 与 `file_count`：一级/二级/三级目录的约定定义与 `is_level2` 一致——直接含视频文件的是一级目录（前端 `hasDirectVideo` 判断，保留「大小」列）；本身不含直接视频、但至少一个直接子文件夹含视频的是二级目录（`level2=true`）；其余多层分类目录为三级及以上。非一级目录且未传 `probe=0` 时，`fill_dir_file_counts` 为各子文件夹填充 `file_count`（该文件夹内直接包含的非目录项个数，不含子文件夹、不递归），供前端「文件数」列与排序使用。缓存独立存于 `AppState.file_counts`（TTL 5 分钟、上限 2000，不与 `probes` 的 `has_video` 缓存混用），并发 4 拉取子目录列表、单次请求最多补查 64 个未缓存目录（超出部分 `file_count` 为 `null`，前端显示 `—`）；`probe=0` 完全跳过目录探测与文件数统计。文件行或非目录行在「文件数」列下显示 `—`。
-  - `scrape_jobs.rs`：刮削任务队列与互斥（409）、TMDB Key 预检（412）与原版的 404/400 预检顺序、`LocalLister` 将本地 `.strm` 目录映射为相对目录树供 Engine 使用（NFO 落在对应视频相对目录下，`ScrapeRecord.files` 相对 `rec.key`，与 `cleanup_record_files` 拼接一致）、清理时只删除记录内 NFO 且校验标记。
-  - `stream.rs`：302、HEAD/GET 直连与分块代理、严格封闭 Range（杜绝夸克对开放 Range 或越界块尾回 200 全文件）、慢连接/空闲中断续传、Retry-After 退避、默认顺序自适应块 + 可选 `QSTRM_STREAM_PARALLEL>1` 批次预取。
+  - `api.rs`：全部业务 API、配置部分更新校验、Cookie 临时客户端验证、`ensureBaseURL`、STRM 扫描、重命名与撤销、Jellyfin 通知。`/api/files` 的 `level2` 与 `file_count` 规则同 v0.1.36（一级目录直接含视频显示大小；非一级目录显示子文件夹内直接文件个数 `file_count`，不含子文件夹；缓存 5 分钟上限 2000、并发 4、单请求最多补查 64 个，`probe=0` 跳过）。
+  - `scrape_jobs.rs`：刮削任务队列与互斥（409）、TMDB Key 预检（412）与 404/400 预检顺序。
+    - `run_job`：`opt.force_overwrite` 使用真实 `job.force`（修复旧代码恒写 `false`）；先 `expand_targets` 把 `target_keys` 每个基准 key 展开为具体刮削目标 `(ck, lib)` 去重后执行；`job.force` 时对具体 `key` 及未覆盖基准 `bk` 各执行一次 `cleanup_record_files`；`manual_id` / `qtext` 在具体 key 的 `prev` 为空时回退 `root_prev`（`job.only_key` 旧记录），避免手动指定 TMDB ID 在目录展开后丢失。
+    - `target_keys` / `expand_targets`：`job.only_key` 为空且库根直接含 STRM 时返回库根 `sub` 交由 `expand_targets` 展开。`expand_targets` 规则：末尾段是季目录名且含父路径 → 递归上溯父目录；无子目录 → `[key]`；存在季命名子目录 → 保持 `[key]` 不拆季；直接 STRM 含集数标记 → 保持 `[key]`；纯容器（直接 STRM 数 0）或「库根且无季子目录」→ 递归展开各含 STRM 子目录（空结果兜底 `[key]`）；其余保持 `[key]`。
+    - `detect_movie`：直接视频无集数标记；子目录是季目录名、含集数标记视频或含 ≥2 个纯数字集名视频 → TV；根目录平铺且 ≥2 个纯数字名文件过半 → TV；其余判 movie。
+    - `LocalLister::fill_map`：`.strm` 虚拟 `file_name` 改为 `{本地磁盘 .strm stem}{网盘原始扩展名}`（无 manifest 时 `{local_stem}.mkv`），保证 NFO `<stem>.nfo` / `<stem>-thumb.jpg` 与磁盘 STRM 文件名完全一致，不再用云端含特殊字符/超长 `m.name` 做 stem。`ScrapeRecord.files` 相对 `rec.key`；`cleanup_record_files` 只删除记录内带 `generated by QuarkStrm` 标记的 NFO（非 QS 标记文件不会被清理误删，覆盖模式则通过 `write_nfo` 直接重写覆盖）。
+  - `stream.rs`：302、HEAD/GET 直连与分块代理、严格封闭 Range、慢连接/空闲中断续传、Retry-After 退避、默认 `QSTRM_STREAM_PARALLEL=1` 顺序自适应块（初始 4MiB、范围 2–16MiB）+ 可选 `QSTRM_STREAM_PARALLEL>1` 批次预取。
 
-## 4. 已完成验证（Windows MSVC）
+## 4. 已完成验证（Windows MSVC，v0.1.37 本地实测）
 
-- `cargo fmt --all -- --check`
-- `cargo clippy --all-targets --locked -- -D warnings`（零警告）
-- `cargo test`：8 个单元测试 + 1 个完整 HTTP 集成测试 `tests/integration.rs`（覆盖 `level2` 与一/二/三级目录的 `file_count` 断言、`probe=0` 跳过统计、媒体库 201/409/排序、STRM 生成、HMAC 签名错误 403、全量 200 与 4 组 Range 206/Content-Range、封闭 Range 核验、HEAD、观看去重、重命名 apply/undo、刮削 412/400/404、302 直连等）。
+- `cargo fmt --all -- --check`：通过。
+- `cargo clippy --all-targets --locked -- -D warnings`：零警告通过。
+- `cargo test --locked`：**20 个单元测试 + 1 个完整 HTTP 集成测试 `tests/integration.rs` 全部通过**。v0.1.37 新增/覆盖重点：
+  - 4 种 NFO 构建器均通过严格单根 XML 解析与根节点名断言，ID/trailer（解析反转义后核对 Kodi URL）/country/无 `<runtime>0</runtime>`/本地图片引用断言；
+  - 非覆盖合并保留手改并补多值/演员角色、无根旧 NFO 被整份替换为合法单根 NFO、非覆盖下无根自有 NFO 落盘重写为 `<episodedetails>`、覆盖模式重写非 QS（TMM）NFO 并保留 `<dateadded>`；
+  - `第 1 集` / `Episode 12` 占位标题识别；目录季号 `dir_season_number` 各变体；
+  - 跨季匹配隔离（S01 文件不会配到 S02）、显式 SxxEyy 与特辑/季目录处理、英文兜底与翻译填充、电影英文兜底与 `images` 海报兜底；
+  - `expand_targets` 容器/季目录展开规则、`LocalLister` 使用磁盘 STRM stem + 原扩展名与 `detect_movie` 判定。
 
 ## 5. 环境变量与运行参数
 
 - 启动参数：`QSTRM_PORT`（默认 28090）、`QSTRM_DATA`（默认 `data`）、`QSTRM_STRM_DIR`（默认 `strm`）。
-- 拉流：`QSTRM_STREAM_PARALLEL`（默认 `1`）、`QSTRM_STREAM_RETRY_AFTER`（默认开）、`QSTRM_STREAM_LOG_ALL`（默认关）。
+- 拉流：`QSTRM_STREAM_PARALLEL`（默认 `1`，建议保持 1 顺序分块）、`QSTRM_STREAM_RETRY_AFTER`（默认开）、`QSTRM_STREAM_LOG_ALL`（默认关）。
+- 刮削开关与选项沿用配置/任务接口：`scrape`（TMDB 刮削默认关闭，需配置 TMDB Key 开启）、`force_overwrite` / 任务 `force`（覆盖模式）、`pick_images`（下载图片）、手动 TMDB ID / 搜索词等。
 
-## 6. 与原版已知差异 / 后续 NAS 实测关注项
+## 6. 已知边界 / NAS 实测与使用注意
 
-1. **刮削候选自动发现细节**：服务端刮削主要走用户选择的媒体库/目录 `key`（`scrape_jobs` 的 `target_keys`），不像 Go `Discover` 对纯本地无网盘上下文的递归目录扫描做那么细的季目录归并启发；在本地 `LocalLister` 映射树中 `collect_episodes` 深度为 2 层（视频根 + 季目录），多级嵌套更深的季子目录需在 NAS 实测确认是否需扩展。
-2. **跨平台绝对路径**：`Store::set_strm_dir` 用当前 OS `Path::is_absolute()` 判断，因此 Windows 下不接收 Linux 风格 `/strm2`（无盘符）为绝对路径；跨平台单测路径应使用 `PathBuf` 按本机构造。部署在 Linux/NAS 上 `/vol1/...` 行为与 Go 一致。
-3. **Dockerfile 未在本机 Docker 实构建**：本机按讨论未装 Docker/WSL。Linux musl 编译由 CI `build-linux`（`x86_64-unknown-linux-musl` + `musl-tools`）验证；Dockerfile 内 Alpine musl 原生构建依赖 `build-base` 编译 `ring` C 汇编。
-4. **非目标**：不要引入 OpenSSL；不要开启 push `main` 自动推 GHCR 镜像（`docker-only.yml` 专用路径除外）。
+1. **语言策略不变**：仍为「中文优先、英文兜底」——中文标题优先（zh-CN > zh-SG > 其他中文），单集中文为占位时落英文标题，英文也空才落 `第 N 集`；简介中文缺失时英文兜底。
+2. **非覆盖模式仍不动 TMM/手工 NFO**：按用户明确口径，非 QS 标记 NFO 只在「覆盖模式」下才允许直接覆盖；要把已被 TMM 刮过的库换成 QS 的完整 NFO，需在 QS 里执行一次**覆盖重新刮削**（或先清理自有 NFO 再普通刮削，但清理只删带 QS 标记的 NFO，TMM NFO 需用覆盖模式处理）。早期无根节点 QS 自有 NFO 即使在非覆盖模式下也会被识别为非法 XML 并整份替换为合法 NFO。
+3. **本地图片与 NFO 引用关系**：NFO 里的本地图片引用在下载/本地已存在图片时写入；Jellyfin 官方规则中 NFO 的图片 URL 优先于文件夹内图片，因此图片未就绪时才写 TMDB URL。TMDB 没有 banner 宽高比图片，只落 `poster.jpg` / `fanart.jpg` / `logo.png` / `season.nfo` 季海报 / `<文件名>-thumb.jpg`，不造 `banner`（`poster`/`fanart`/`logo` 文件名均对齐 Jellyfin 官方本地图片命名表）。
+4. **多集合并文件与季目录布局**：单个文件对应多集（如 `S01E01-E02`）时只写起始集元数据到该文件对应的 `<stem>.nfo`；季目录命名支持常见中英文/Sxx 形式，特别冷门的自定义季目录名会回退到 `fallback_season`，若遇到个别季配错可手动指定 TMDB ID 或在文件名中补 `SxxExx`。
+5. **Jellyfin 端生效**：QS 写好 NFO/图片后，需要在 Jellyfin 对该媒体库执行「扫描媒体库文件」并在需要时「刷新元数据」（Jellyfin 规则中本地 NFO 与本地图片始终优先于 TMDB 远程 provider）。
+6. **跨平台路径**：`Store::set_strm_dir` 用当前 OS `Path::is_absolute()` 判断，Windows 下不接收 Linux 风格 `/strm2`（无盘符）为绝对路径；Linux/NAS 上 `/vol1/...` 正常。
+7. **构建环境**：本机无 Docker/WSL，Dockerfile 由 GitHub Actions `docker-only.yml` 云端原生构建（Alpine musl + `build-base` 编译 `ring`），本地验证用 Windows MSVC（VS2022 BuildTools）。
+8. **非目标**：不要引入 OpenSSL；不要恢复发布 Linux/Windows 独立二进制包、`v*` 正式 tag 或 GitHub Release。

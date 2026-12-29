@@ -393,27 +393,64 @@ fn dir_has_strm(dir: &Path, depth: i32) -> bool {
 }
 
 async fn run_job(state: &Arc<AppState>, tmdb: Arc<Tmdb>, job: &Job) {
-    let specs = target_keys(state, job);
-    let eng = Engine::new(tmdb, state.st.strm_dir());
-    for key in specs {
+    let base_keys = target_keys(state, job);
+    let strm_root = state.st.strm_dir();
+    let mut expanded: Vec<(String, Library)> = Vec::new();
+    for bk in &base_keys {
         let lib = job
             .libs
             .iter()
             .find(|l| {
                 let sub = sanitize_segment(&l.local_subdir);
-                key == sub || key.starts_with(&format!("{sub}/"))
+                bk == &sub || bk.starts_with(&format!("{sub}/"))
             })
             .or_else(|| job.libs.first());
         let Some(lib) = lib else {
             continue;
         };
-        let prev = state.st.get_scrape(&key);
-        if job.force {
-            if let Some(r) = &prev {
-                cleanup_record_files(state, r);
+        let lib_sub = sanitize_segment(&lib.local_subdir);
+        for ck in expand_targets(&strm_root, &lib_sub, bk) {
+            if !expanded.iter().any(|(k, _)| k == &ck) {
+                expanded.push((ck, lib.clone()));
             }
         }
-        let Some(local_lister) = build_local_lister(state, &key, lib) else {
+    }
+
+    let eng = Engine::new(tmdb, strm_root);
+    let root_prev = if job.only_key.is_empty() {
+        None
+    } else {
+        state.st.get_scrape(&job.only_key)
+    };
+    let mut cleaned_keys = std::collections::HashSet::new();
+    for (key, lib) in expanded {
+        if job.force {
+            if let Some(r) = state.st.get_scrape(&key) {
+                cleanup_record_files(state, &r);
+            }
+            // 父级容器目录若以前作为整体刮过，覆盖模式下也清理一次其旧记录文件
+            for bk in &base_keys {
+                if bk != &key && cleaned_keys.insert(bk.clone()) {
+                    if let Some(r) = state.st.get_scrape(bk) {
+                        cleanup_record_files(state, &r);
+                    }
+                }
+            }
+        }
+        let prev = state.st.get_scrape(&key);
+        let manual_id = prev
+            .as_ref()
+            .map(|p| p.manual_id)
+            .filter(|m| *m > 0)
+            .or_else(|| root_prev.as_ref().map(|p| p.manual_id).filter(|m| *m > 0))
+            .unwrap_or(0);
+        let qtext = prev
+            .as_ref()
+            .map(|p| p.query.clone())
+            .filter(|q| !q.trim().is_empty())
+            .or_else(|| root_prev.as_ref().map(|p| p.query.clone()))
+            .unwrap_or_default();
+        let Some(local_lister) = build_local_lister(state, &key, &lib) else {
             continue;
         };
         let name = key.rsplit('/').next().unwrap_or(&key).to_string();
@@ -428,14 +465,12 @@ async fn run_job(state: &Arc<AppState>, tmdb: Arc<Tmdb>, job: &Job) {
         };
         let opt = Opts {
             lang: "zh-CN".into(),
-            force_overwrite: false,
+            force_overwrite: job.force,
             pick_images: true,
             series: String::new(),
             custom_series_fid: String::new(),
             output_dir: key.clone(),
         };
-        let manual_id = prev.as_ref().map(|p| p.manual_id).unwrap_or(0);
-        let qtext = prev.as_ref().map(|p| p.query.clone()).unwrap_or_default();
         let oc = eng
             .scrape_one(
                 &local_lister,
@@ -470,25 +505,131 @@ fn save_outcome(state: &AppState, key: &str, oc: &ItemOutcome, prev: Option<&Scr
 }
 
 fn target_keys(state: &AppState, job: &Job) -> Vec<String> {
-    let root = state.st.strm_dir();
     if !job.only_key.is_empty() {
         return vec![job.only_key.clone()];
     }
+    // 整库任务：每个媒体库先以库根为起点，由 expand_targets 展开为具体剧目/电影目录
+    // （避免把含多个子剧的库根当成一部剧刮，也避免 .strm 直接位于库根时漏刮）。
+    let root = state.st.strm_dir();
     let mut keys = Vec::new();
     for lib in &job.libs {
         let sub = sanitize_segment(&lib.local_subdir);
         let base = root.join(&sub);
-        if let Ok(rd) = fs::read_dir(&base) {
-            for e in rd.flatten().filter(|e| e.path().is_dir()) {
-                if dir_has_strm(&e.path(), 3) {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    keys.push(format!("{sub}/{name}"));
+        if base.is_dir() && dir_has_strm(&base, 3) {
+            keys.push(sub);
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn is_season_folder_name(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let l = t.to_ascii_lowercase();
+    let prefix_hit = l.starts_with('s') || l.starts_with("season") || t.starts_with('第');
+    prefix_hit && crate::rename::dir_season_number(t).is_some()
+}
+
+fn direct_strm_info(abs: &Path) -> (usize, bool) {
+    let mut count = 0usize;
+    let mut has_ep_marker = false;
+    if let Ok(rd) = fs::read_dir(abs) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("strm"))
+            {
+                count += 1;
+                let fname = e.file_name().to_string_lossy().into_owned();
+                if crate::rename::has_episode_marker(&fname) {
+                    has_ep_marker = true;
                 }
             }
         }
     }
-    keys.sort();
-    keys
+    (count, has_ep_marker)
+}
+
+fn child_strm_dirs(abs: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(abs) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && dir_has_strm(&p, 3) {
+                out.push((e.file_name().to_string_lossy().into_owned(), p));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 将选中的目录 key 解析为真正应该作为一部剧/一部电影来刮的具体目录：
+/// - 选中季目录（Season 1/S01/第1季等）→ 上溯到所属剧目录；
+/// - 媒体库根或纯分类目录（内部是多个剧目/电影子文件夹，本身没有直接剧集文件）→ 递归展开各子目录；
+/// - 含季子目录或含剧集标记文件的目录 → 保持为剧目根目录本身。
+fn expand_targets(strm_root: &Path, lib_sub: &str, key: &str) -> Vec<String> {
+    expand_inner(strm_root, lib_sub, key, 0)
+}
+
+fn expand_inner(strm_root: &Path, lib_sub: &str, key: &str, depth: i32) -> Vec<String> {
+    if depth > 6 || key.is_empty() {
+        return Vec::new();
+    }
+    let Some(abs) = safe_join(strm_root, key) else {
+        return Vec::new();
+    };
+    if !abs.is_dir() {
+        return vec![key.to_string()];
+    }
+    let seg = key.rsplit('/').next().unwrap_or(key);
+    if is_season_folder_name(seg) {
+        if let Some((parent, _)) = key.rsplit_once('/') {
+            if !parent.is_empty() {
+                return expand_inner(strm_root, lib_sub, parent, depth + 1);
+            }
+        }
+    }
+    let children = child_strm_dirs(&abs);
+    if children.is_empty() {
+        return vec![key.to_string()];
+    }
+    let season_child_count = children
+        .iter()
+        .filter(|(n, _)| is_season_folder_name(n))
+        .count();
+    let (direct_count, direct_has_ep) = direct_strm_info(&abs);
+
+    if season_child_count > 0 {
+        // 只要存在季命名的子文件夹，就视为剧目根（不再把季目录拆成独立剧）
+        return vec![key.to_string()];
+    }
+    if direct_has_ep {
+        return vec![key.to_string()];
+    }
+    let is_pure_container = direct_count == 0 || (key == lib_sub && season_child_count == 0);
+    if !is_pure_container {
+        return vec![key.to_string()];
+    }
+    let mut out = Vec::new();
+    for (cname, _) in &children {
+        let ck = format!("{key}/{}", sanitize_segment(cname));
+        for sub_k in expand_inner(strm_root, lib_sub, &ck, depth + 1) {
+            if !out.contains(&sub_k) {
+                out.push(sub_k);
+            }
+        }
+    }
+    if out.is_empty() {
+        vec![key.to_string()]
+    } else {
+        out
+    }
 }
 
 fn detect_movie(l: &LocalLister, root: &str) -> bool {
@@ -497,13 +638,67 @@ fn detect_movie(l: &LocalLister, root: &str) -> bool {
         .get(root)
         .into_iter()
         .flatten()
-        .filter(|f| f.file)
+        .filter(|f| f.file && crate::rename::is_video(&f.file_name))
         .collect();
-    !files.is_empty()
-        && !files
+    if files.is_empty()
+        || files
             .iter()
             .any(|f| crate::rename::has_episode_marker(&f.file_name))
-        && !l.map.keys().any(|k| k.starts_with(&format!("{root}/")))
+    {
+        return false;
+    }
+    let prefix = format!("{root}/");
+    for (k, entries) in &l.map {
+        let Some(rest) = k.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() || rest.contains('/') {
+            continue;
+        }
+        let child_name = l
+            .map
+            .get(root)
+            .into_iter()
+            .flatten()
+            .find(|f| !f.file && &f.fid == k)
+            .map(|f| f.file_name.as_str())
+            .unwrap_or(rest);
+        if is_season_folder_name(child_name) {
+            return false;
+        }
+        let mut child_videos = 0usize;
+        let mut child_numeric = 0usize;
+        for f in entries.iter().filter(|f| f.file) {
+            child_videos += 1;
+            if crate::rename::has_episode_marker(&f.file_name) {
+                return false;
+            }
+            let stem = f
+                .file_name
+                .rfind('.')
+                .map(|i| &f.file_name[..i])
+                .unwrap_or(&f.file_name);
+            if stem.parse::<i32>().is_ok_and(|n| (1..=300).contains(&n)) {
+                child_numeric += 1;
+            }
+        }
+        if child_videos > 0 && child_numeric >= 2 {
+            return false;
+        }
+    }
+    // 根目录直接平铺大量纯数字集号文件时视为剧集而非电影
+    let numeric_count = files
+        .iter()
+        .filter(|f| {
+            let stem = f
+                .file_name
+                .rfind('.')
+                .map(|i| &f.file_name[..i])
+                .unwrap_or(&f.file_name);
+            stem.parse::<i32>().is_ok_and(|n| (1..=300).contains(&n))
+        })
+        .count();
+    !(numeric_count >= 2 && numeric_count * 2 >= files.len())
 }
 
 struct LocalLister {
@@ -563,8 +758,12 @@ fn fill_map(
             .is_some_and(|x| x.eq_ignore_ascii_case("strm"))
         {
             let rel = rel_slash(p.strip_prefix(root).unwrap_or(&p));
+            // NFO/图片命名严格使用磁盘上实际的 .strm 文件名 stem（与 STRM 文件名一一对应，避免云端原名含非法字符或超长导致错位）
+            let local_stem = &fname[..fname.len().saturating_sub(5)];
             let (fid, vname) = if let Some(m) = manifest.get(&rel) {
-                (m.fid.clone(), m.name.clone())
+                let raw_ext = crate::rename::extension(&m.name);
+                let ext = if raw_ext.is_empty() { ".mkv" } else { raw_ext };
+                (m.fid.clone(), format!("{local_stem}{ext}"))
             } else {
                 let txt = fs::read_to_string(&p).unwrap_or_default();
                 let ufid = txt
@@ -573,8 +772,7 @@ fn fill_map(
                     .and_then(|s| s.split('/').next())
                     .unwrap_or("")
                     .to_string();
-                let stem = fname.strip_suffix(".strm").unwrap_or(&fname);
-                (ufid, format!("{stem}.mkv"))
+                (ufid, format!("{local_stem}.mkv"))
             };
             if !fid.is_empty() {
                 map.entry(cur_rel.into()).or_default().push(QFile {
@@ -691,4 +889,112 @@ async fn notify_jellyfin(state: &Arc<AppState>) {
         .header("X-Emby-Token", cfg.jellyfin_api_key)
         .send()
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::ManifestEntry;
+
+    fn touch(p: &Path) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"http://localhost/s/fid1/token").unwrap();
+    }
+
+    #[test]
+    fn expand_container_and_season_targets() {
+        let td = tempfile::tempdir().unwrap();
+        let r = td.path();
+        touch(&r.join("剧集库/庆余年/Season 1/01.strm"));
+        touch(&r.join("剧集库/庆余年/Season 2/01.strm"));
+        touch(&r.join("剧集库/庆余年/花絮/特辑01.strm"));
+        touch(&r.join("剧集库/新剧/01.strm"));
+        touch(&r.join("分类/剧A/第01集.strm"));
+        touch(&r.join("分类/剧B/第01集.strm"));
+        touch(&r.join("单剧库/Season 1/E01.strm"));
+
+        // 选中季目录 → 上溯剧目录
+        assert_eq!(
+            expand_targets(r, "剧集库", "剧集库/庆余年/Season 2"),
+            vec!["剧集库/庆余年"]
+        );
+        // 剧目录（含 Season 子目录 + 花絮目录）保持整体
+        assert_eq!(
+            expand_targets(r, "剧集库", "剧集库/庆余年"),
+            vec!["剧集库/庆余年"]
+        );
+        // 媒体库根（多个剧目子文件夹）展开为各剧目录
+        let lib_keys = expand_targets(r, "剧集库", "剧集库");
+        assert_eq!(
+            lib_keys,
+            vec!["剧集库/庆余年".to_string(), "剧集库/新剧".to_string()]
+        );
+        // 纯分类目录（内部无直接视频、多个剧子文件夹）展开
+        let cat_keys = expand_targets(r, "分类", "分类");
+        assert_eq!(
+            cat_keys,
+            vec!["分类/剧A".to_string(), "分类/剧B".to_string()]
+        );
+        // 库根本身直接是 Season 1（单剧库）不展开
+        assert_eq!(expand_targets(r, "单剧库", "单剧库"), vec!["单剧库"]);
+    }
+
+    #[test]
+    fn local_lister_uses_disk_strm_stem_and_detect_movie() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        // 磁盘上实际生成的 STRM 文件名经过 sanitize_segment（冒号变成下划线）
+        touch(&root.join("电影/流浪地球2 (2023)/流浪地球2 _ 加长版.strm"));
+        touch(&root.join("电影/流浪地球2 (2023)/花絮/花絮片段.strm"));
+        let mut manifest = HashMap::new();
+        manifest.insert(
+            "电影/流浪地球2 (2023)/流浪地球2 _ 加长版.strm".to_string(),
+            ManifestEntry {
+                fid: "cloud_fid_1".into(),
+                name: "流浪地球2 : 加长版.mp4".into(),
+                size: 100,
+                updated_at: 0,
+            },
+        );
+        let mut map = HashMap::new();
+        fill_map(root, &root.join("电影"), "电影", &manifest, &mut map, 0);
+        let l = LocalLister { map };
+        let listing = &l.map["电影/流浪地球2 (2023)"];
+        let vf: Vec<_> = listing.iter().filter(|f| f.file).collect();
+        assert_eq!(vf.len(), 1);
+        assert_eq!(vf[0].file_name, "流浪地球2 _ 加长版.mp4");
+        assert_eq!(
+            vf[0].file_name.rsplit_once('.').unwrap().0,
+            "流浪地球2 _ 加长版"
+        );
+        assert!(detect_movie(&l, "电影/流浪地球2 (2023)"));
+
+        let mut map2 = HashMap::new();
+        touch(&root.join("剧集/庆余年/Season 1/01.strm"));
+        fill_map(
+            root,
+            &root.join("剧集"),
+            "剧集",
+            &HashMap::new(),
+            &mut map2,
+            0,
+        );
+        let l2 = LocalLister { map: map2 };
+        assert!(!detect_movie(&l2, "剧集/庆余年"));
+
+        let mut map3 = HashMap::new();
+        touch(&root.join("剧集/某剧/01.strm"));
+        touch(&root.join("剧集/某剧/02.strm"));
+        touch(&root.join("剧集/某剧/03.strm"));
+        fill_map(
+            root,
+            &root.join("剧集/某剧"),
+            "剧集/某剧",
+            &HashMap::new(),
+            &mut map3,
+            0,
+        );
+        let l3 = LocalLister { map: map3 };
+        assert!(!detect_movie(&l3, "剧集/某剧"));
+    }
 }
