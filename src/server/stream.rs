@@ -6,8 +6,9 @@ use axum::{
     http::{HeaderMap, Method, Request, header},
     response::Response,
 };
-use std::future::Future;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 pub const LINK_TTL_SECS: u64 = 120;
@@ -34,6 +35,25 @@ fn chunk_log_all() -> bool {
 }
 fn slow_log_speed() -> f64 {
     env_i64("QSTRM_STREAM_SLOW_LOG_KBPS", 800, 0, 102400) as f64 * 1024.0
+}
+fn slow_abort_bps() -> f64 {
+    env_i64("QSTRM_STREAM_ABORT_KBPS", 512, 0, 102400) as f64 * 1024.0
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConcurrentParams {
+    nconn: usize,
+    chunk_size: i64,
+    readahead_bytes: i64,
+    slow_abort_bps: f64,
+}
+fn default_concurrent_params(nconn: i64) -> ConcurrentParams {
+    ConcurrentParams {
+        nconn: (nconn as usize).clamp(1, 16),
+        chunk_size: env_i64("QSTRM_STREAM_PARALLEL_CHUNK_MB", 4, 2, 32) * 1024 * 1024,
+        readahead_bytes: env_i64("QSTRM_STREAM_READAHEAD_MB", 32, 4, 512) * 1024 * 1024,
+        slow_abort_bps: slow_abort_bps(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +229,19 @@ pub async fn fetch_link(
             }
         }
     }
+    // 单飞去重：并发 worker 同时发现直链过期/需要强刷时，串行进入并在锁内复查缓存，避免并发狂刷 download_url
+    let _api_mu = state.link_fetch_mu.lock().await;
+    if !fresh {
+        if let Some(e) = state.links.lock().unwrap().get(fid).cloned() {
+            if e.expires.map(|t| Instant::now() < t).unwrap_or(false) {
+                return Ok(e);
+            }
+        }
+    }
+    fetch_link_locked(state, fid).await
+}
+
+async fn fetch_link_locked(state: &Arc<AppState>, fid: &str) -> Result<LinkEntry, QuarkError> {
     let u = state.quark().download_url(fid).await?;
     let e = LinkEntry {
         url: u,
@@ -230,13 +263,20 @@ async fn refresh_link(
     fid: &str,
     old: &LinkEntry,
 ) -> Result<LinkEntry, QuarkError> {
+    let _api_mu = state.link_fetch_mu.lock().await;
+    // 其它 worker 已经把同一条旧直链换成新直链且仍有效时，直接复用，不再调 API
+    if let Some(e) = state.links.lock().unwrap().get(fid).cloned() {
+        if e.url != old.url && e.expires.map(|t| Instant::now() < t).unwrap_or(false) {
+            return Ok(e);
+        }
+    }
     {
         let mut m = state.links.lock().unwrap();
         if m.get(fid).map(|x| x.url.as_str()) == Some(old.url.as_str()) {
             m.remove(fid);
         }
     }
-    fetch_link(state, fid, true).await
+    fetch_link_locked(state, fid).await
 }
 
 async fn cdn_request(
@@ -316,9 +356,18 @@ pub async fn handle_stream(State(state): State<Arc<AppState>>, req: Request<Body
     if rg.fallback {
         return proxy_single(&state, &fid, &name, link, method, range_hdr, ua).await;
     }
-    let parallel = env_i64("QSTRM_STREAM_PARALLEL", 1, 1, 16);
+    let parallel = env_i64("QSTRM_STREAM_PARALLEL", 3, 1, 16);
     if parallel > 1 {
-        proxy_parallel(state, fid, name, link, rg, parallel as usize, ua).await
+        proxy_concurrent(
+            state,
+            fid,
+            name,
+            link,
+            rg,
+            default_concurrent_params(parallel),
+            ua,
+        )
+        .await
     } else {
         proxy_chunked(state, fid, name, link, rg, ua).await
     }
@@ -678,13 +727,20 @@ async fn produce_sequential(
         if need <= 0 {
             break;
         }
-        let t0 = Instant::now();
         let mut resp = cur.resp;
-        let written_total =
-            read_chunk_stream(&mut resp, need, pos, slow_runs < 8, &tx, &guard).await;
+        let written_total = read_chunk_stream(
+            &mut resp,
+            need,
+            pos,
+            slow_runs < 8,
+            &tx,
+            &guard,
+            slow_abort_bps(),
+        )
+        .await;
         let written = written_total.written;
         let aborted = written_total.aborted;
-        let elapsed = t0.elapsed();
+        let elapsed = written_total.net_dur;
         let speed = if elapsed.as_secs_f64() > 0.0 {
             written as f64 / elapsed.as_secs_f64()
         } else {
@@ -731,6 +787,8 @@ struct ReadOut {
     written: i64,
     aborted: bool,
     receiver_open: bool,
+    /// 纯网络读取耗时（不含等待客户端接收的背压时间）
+    net_dur: Duration,
 }
 async fn read_chunk_stream(
     resp: &mut reqwest::Response,
@@ -739,81 +797,95 @@ async fn read_chunk_stream(
     watch: bool,
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     guard: &super::PlayGuard,
+    slow_abort_bps: f64,
 ) -> ReadOut {
     let started = Instant::now();
     let mut last_data = Instant::now();
     let (mut total, mut win_bytes) = (0i64, 0i64);
-    let mut win_start = Instant::now();
+    let mut net_dur = Duration::ZERO;
+    let mut win_net_dur = Duration::ZERO;
     while total < need {
         let fut = resp.chunk();
         tokio::pin!(fut);
         loop {
-            match tokio::time::timeout(Duration::from_millis(500), &mut fut).await {
+            let t0 = Instant::now();
+            let r = tokio::time::timeout(Duration::from_millis(500), &mut fut).await;
+            let dt = t0.elapsed();
+            net_dur += dt;
+            win_net_dur += dt;
+            let mut one_done = false;
+            match r {
                 Ok(Ok(Some(bytes))) => {
-                    if bytes.is_empty() {
-                        break;
-                    }
-                    let remain = need - total;
-                    let n = (bytes.len() as i64).min(remain);
-                    let out = if (n as usize) == bytes.len() {
-                        bytes
-                    } else {
-                        bytes.slice(..n as usize)
-                    };
-                    if tx.send(Ok(out)).await.is_err() {
-                        return ReadOut {
-                            written: total + n,
-                            aborted: false,
-                            receiver_open: false,
+                    one_done = true;
+                    if !bytes.is_empty() {
+                        let remain = need - total;
+                        let n = (bytes.len() as i64).min(remain);
+                        let out = if (n as usize) == bytes.len() {
+                            bytes
+                        } else {
+                            bytes.slice(..n as usize)
                         };
+                        if tx.send(Ok(out)).await.is_err() {
+                            return ReadOut {
+                                written: total + n,
+                                aborted: false,
+                                receiver_open: false,
+                                net_dur,
+                            };
+                        }
+                        guard.progress(start_pos + total, n);
+                        total += n;
+                        last_data = Instant::now();
                     }
-                    guard.progress(start_pos + total, n);
-                    total += n;
-                    last_data = Instant::now();
-                    break;
                 }
                 Ok(Ok(None)) => {
                     return ReadOut {
                         written: total,
-                        aborted: false,
+                        aborted: total < need,
                         receiver_open: true,
+                        net_dur,
                     };
                 }
                 Ok(Err(_)) => {
                     return ReadOut {
                         written: total,
-                        aborted: false,
+                        aborted: total < need,
                         receiver_open: true,
+                        net_dur,
                     };
                 }
-                Err(_) => {
-                    if watch {
-                        let idle = last_data.elapsed();
-                        if (total > 0 && idle > Duration::from_secs(5))
-                            || (total == 0 && started.elapsed() > Duration::from_secs(10))
-                        {
-                            return ReadOut {
-                                written: total,
-                                aborted: true,
-                                receiver_open: true,
-                            };
-                        }
-                        if win_start.elapsed() >= Duration::from_secs(3) {
-                            let speed =
-                                (total - win_bytes) as f64 / win_start.elapsed().as_secs_f64();
-                            win_start = Instant::now();
-                            win_bytes = total;
-                            if total > 0 && speed < 300.0 * 1024.0 {
-                                return ReadOut {
-                                    written: total,
-                                    aborted: true,
-                                    receiver_open: true,
-                                };
-                            }
-                        }
-                    }
-                    continue;
+                Err(_) => {}
+            }
+            if watch {
+                let idle = last_data.elapsed();
+                if (total > 0 && idle > Duration::from_secs(5))
+                    || (total == 0 && started.elapsed() > Duration::from_secs(10))
+                {
+                    return ReadOut {
+                        written: total,
+                        aborted: true,
+                        receiver_open: true,
+                        net_dur,
+                    };
                 }
+                if win_net_dur >= Duration::from_secs(3) {
+                    let speed = win_bytes as f64 / win_net_dur.as_secs_f64();
+                    let had_traffic = win_bytes > 0;
+                    win_bytes = 0;
+                    win_net_dur = Duration::ZERO;
+                    if had_traffic && slow_abort_bps > 0.0 && speed < slow_abort_bps {
+                        return ReadOut {
+                            written: total,
+                            aborted: true,
+                            receiver_open: true,
+                            net_dur,
+                        };
+                    }
+                }
+            }
+            // 本次 chunk future 已完成（或空片）：需要外层重新取下一 chunk
+            if one_done {
+                break;
             }
         }
     }
@@ -821,6 +893,7 @@ async fn read_chunk_stream(
         written: total,
         aborted: false,
         receiver_open: true,
+        net_dur,
     }
 }
 fn should_log_chunk(written: i64, elapsed: Duration, aborted: bool) -> bool {
@@ -831,15 +904,26 @@ fn should_log_chunk(written: i64, elapsed: Duration, aborted: bool) -> bool {
     s > 0.0 && elapsed.as_secs_f64() > 0.0 && (written as f64 / elapsed.as_secs_f64()) < s
 }
 
-// 可选并行预取：仅在 QSTRM_STREAM_PARALLEL > 1 时启用，批次内并发拉取，严格按序发给播放器。
-#[allow(clippy::type_complexity)]
-async fn proxy_parallel(
+// 真并发预取管道（默认 QSTRM_STREAM_PARALLEL=3）：
+// - 多 worker 真正并发领取互不重叠的封闭分块区间，边下边按精确字节偏移写入有序缓冲；
+// - 发送循环严格按 deliver_pos 顺序流式推给客户端（首段到达即发，无需等整块下完）；
+// - 预读窗口背压（默认 32MiB）+ JoinSet 取消联动：客户端断开/暂停即停止拉流，绝不后台偷跑流量。
+
+struct ConcShared {
+    next_fetch: AtomicI64,
+    buffered: AtomicI64,
+    map: StdMutex<BTreeMap<i64, Bytes>>,
+    notify: tokio::sync::Notify,
+    fatal: StdMutex<Option<String>>,
+}
+
+async fn proxy_concurrent(
     state: Arc<AppState>,
     fid: String,
     name: String,
     link: LinkEntry,
     rg: RangeSpec,
-    nconn: usize,
+    params: ConcurrentParams,
     ua: String,
 ) -> Response {
     let start = if rg.has_range { rg.start } else { 0 };
@@ -859,84 +943,52 @@ async fn proxy_parallel(
     } else {
         total - 1
     };
-    let size = (4 * 1024 * 1024i64).min(stream_chunk_max()).max(1);
+    let first = match open_chunk(&state, &fid, link, start, end, params.chunk_size).await {
+        Ok(o) => o,
+        Err(e) => return text_response(502, format!("{e}\n")),
+    };
+    if first.resp.status().as_u16() != 206 {
+        let st = first.resp.status().as_u16();
+        return if st == 416 {
+            Response::builder()
+                .status(416)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .body(Body::empty())
+                .unwrap()
+        } else {
+            text_response(502, format!("夸克 CDN 返回异常状态 {st}\n"))
+        };
+    }
+    let ct = header_str(first.resp.headers(), header::CONTENT_TYPE)
+        .unwrap_or_else(|| mime_by_ext(&name).into());
+    let et = header_str(first.resp.headers(), header::ETAG);
+    let lm = header_str(first.resp.headers(), header::LAST_MODIFIED);
     let guard = state.begin_play(
         &fid,
         &name,
-        "服务端代理(并行)",
+        "服务端代理",
         if rg.has_range { 206 } else { 200 },
         start,
         total,
         false,
         &ua,
     );
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-    tokio::spawn(async move {
-        let mut pos = start;
-        let g = guard;
-        let mut buf_pos = start;
-        let mut cur_link = link;
-        let mut fetch_map: std::collections::BTreeMap<
-            i64,
-            std::pin::Pin<Box<dyn Future<Output = (i64, Vec<u8>, LinkEntry)> + Send>>,
-        > = std::collections::BTreeMap::new();
-        while pos <= end {
-            while fetch_map.len() < nconn && buf_pos <= end {
-                let st = buf_pos;
-                let ed = (pos_end(buf_pos, size)).min(end);
-                let stc = state.clone();
-                let f_id = fid.clone();
-                let lk = cur_link.clone();
-                fetch_map.insert(
-                    st,
-                    Box::pin(async move {
-                        let mut cur = lk;
-                        for a in 0..5u32 {
-                            if a > 0 {
-                                tokio::time::sleep(chunk_retry_delay(a - 1)).await;
-                            }
-                            let mut hdr = HeaderMap::new();
-                            hdr.insert(header::RANGE, format!("bytes={st}-{ed}").parse().unwrap());
-                            if let Ok(r) = stc
-                                .quark()
-                                .do_cdn(Method::GET, &cur.url, &hdr, &cur.cookie, true)
-                                .await
-                            {
-                                if r.status().as_u16() == 206 {
-                                    if let Ok(b) = r.bytes().await {
-                                        return (st, b.to_vec(), cur);
-                                    }
-                                }
-                            }
-                            if let Ok(nl) = refresh_link(&stc, &f_id, &cur).await {
-                                cur = nl;
-                            }
-                        }
-                        (st, Vec::new(), cur)
-                    }),
-                );
-                buf_pos += size;
-            }
-            let Some((_, fut)) = fetch_map.pop_first() else {
-                break;
-            };
-            let (_, data, lk) = fut.await;
-            cur_link = lk;
-            if data.is_empty() {
-                break;
-            }
-            for chunk in data.chunks(65536) {
-                if tx.send(Ok(Bytes::copy_from_slice(chunk))).await.is_err() {
-                    return;
-                }
-                g.progress(pos, chunk.len() as i64);
-                pos += chunk.len() as i64;
-            }
-        }
-    });
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::spawn(run_concurrent_pipe(
+        state,
+        PipeJob {
+            fid,
+            start,
+            end,
+            params,
+            first,
+            guard,
+        },
+        tx,
+    ));
     let mut b = Response::builder()
         .status(if rg.has_range { 206 } else { 200 })
-        .header(header::CONTENT_TYPE, mime_by_ext(&name))
+        .header(header::CONTENT_TYPE, ct)
         .header("accept-ranges", "bytes")
         .header("content-length", (end - start + 1).to_string())
         .header("cache-control", "no-store");
@@ -946,13 +998,302 @@ async fn proxy_parallel(
             format!("bytes {start}-{end}/{total}"),
         );
     }
+    if let Some(v) = et {
+        b = b.header(header::ETAG, v);
+    }
+    if let Some(v) = lm {
+        b = b.header(header::LAST_MODIFIED, v);
+    }
     b.body(Body::from_stream(
         tokio_stream::wrappers::ReceiverStream::new(rx),
     ))
     .unwrap()
 }
-fn pos_end(pos: i64, size: i64) -> i64 {
-    pos + size - 1
+
+struct PipeJob {
+    fid: String,
+    start: i64,
+    end: i64,
+    params: ConcurrentParams,
+    first: Opened,
+    guard: super::PlayGuard,
+}
+
+async fn run_concurrent_pipe(
+    state: Arc<AppState>,
+    job: PipeJob,
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) {
+    let PipeJob {
+        fid,
+        start,
+        end,
+        params,
+        first,
+        guard,
+    } = job;
+    let first_end = (start + params.chunk_size - 1).min(end);
+    let shared = Arc::new(ConcShared {
+        next_fetch: AtomicI64::new(first_end + 1),
+        buffered: AtomicI64::new(0),
+        map: StdMutex::new(BTreeMap::new()),
+        notify: tokio::sync::Notify::new(),
+        fatal: StdMutex::new(None),
+    });
+    let mut workers = tokio::task::JoinSet::new();
+    let mut first_resp = Some(first.resp);
+    for i in 0..params.nconn {
+        let stc = state.clone();
+        let f = fid.clone();
+        let sh = shared.clone();
+        let p = params;
+        let assigned_first = if i == 0 {
+            Some((start, first_end, first_resp.take().unwrap()))
+        } else {
+            None
+        };
+        workers.spawn(async move {
+            let r = conc_worker(stc, &f, &sh, end, p, assigned_first).await;
+            if let Err(e) = &r {
+                let mut fg = sh.fatal.lock().unwrap();
+                if fg.is_none() {
+                    *fg = Some(e.clone());
+                }
+            }
+            sh.notify.notify_waiters();
+            r
+        });
+    }
+    drop(first_resp);
+
+    let mut deliver_pos = start;
+    'outer: loop {
+        if deliver_pos > end || tx.is_closed() {
+            break;
+        }
+        let fatal_err = { shared.fatal.lock().unwrap().clone() };
+        if let Some(err) = fatal_err {
+            let _ = tx
+                .send(Err(std::io::Error::other(format!("并发拉流中断: {err}"))))
+                .await;
+            break;
+        }
+        let popped = {
+            let mut m = shared.map.lock().unwrap();
+            match m.pop_first() {
+                Some((k, b)) if k == deliver_pos => Some(b),
+                Some((k, b)) => {
+                    m.insert(k, b);
+                    None
+                }
+                None => None,
+            }
+        };
+        match popped {
+            Some(b) => {
+                let n = b.len() as i64;
+                guard.progress(deliver_pos, n);
+                deliver_pos += n;
+                if tx.send(Ok(b)).await.is_err() {
+                    break 'outer;
+                }
+                shared.buffered.fetch_sub(n, Ordering::Relaxed);
+                shared.notify.notify_waiters();
+            }
+            None => {
+                tokio::select! {
+                    _ = tx.closed() => break 'outer,
+                    _ = shared.notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            }
+        }
+    }
+    // 客户端断开/流结束/出错：统一取消所有正在拉流的 worker，立即关闭全部 CDN 连接
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+}
+
+async fn conc_worker(
+    state: Arc<AppState>,
+    fid: &str,
+    shared: &Arc<ConcShared>,
+    end: i64,
+    params: ConcurrentParams,
+    assigned_first: Option<(i64, i64, reqwest::Response)>,
+) -> Result<(), String> {
+    if let Some((cs, ce, resp)) = assigned_first {
+        conc_fetch_block(
+            &state,
+            fid,
+            cs,
+            ce,
+            Some(resp),
+            shared,
+            params.slow_abort_bps,
+        )
+        .await?;
+    }
+    loop {
+        // 预读窗口背压：未交付给客户端的字节达到上限时，停止领取新块等待消费释放空间
+        while shared.buffered.load(Ordering::Relaxed) >= params.readahead_bytes {
+            if shared.fatal.lock().unwrap().is_some() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = shared.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+        let cs = shared
+            .next_fetch
+            .fetch_add(params.chunk_size, Ordering::Relaxed);
+        if cs > end {
+            return Ok(());
+        }
+        let ce = (cs + params.chunk_size - 1).min(end);
+        conc_fetch_block(&state, fid, cs, ce, None, shared, params.slow_abort_bps).await?;
+    }
+}
+
+async fn conc_fetch_block(
+    state: &Arc<AppState>,
+    fid: &str,
+    cs: i64,
+    ce: i64,
+    first_resp: Option<reqwest::Response>,
+    shared: &Arc<ConcShared>,
+    slow_abort_bps: f64,
+) -> Result<(), String> {
+    let mut pos = cs;
+    let mut pre = first_resp;
+    let mut fail_streak = 0u32;
+    while pos <= ce {
+        let mut resp = if let Some(r) = pre.take() {
+            r
+        } else {
+            let link = fetch_link(state, fid, false)
+                .await
+                .map_err(|e| e.to_string())?;
+            let opened = open_chunk(state, fid, link, pos, ce, ce - pos + 1)
+                .await
+                .map_err(|e| format!("分块 {cs} 连接失败: {e}"))?;
+            if opened.resp.status().as_u16() != 206 {
+                return Err(format!(
+                    "分块 {cs} 重连后状态码 {} 异常",
+                    opened.resp.status()
+                ));
+            }
+            opened.resp
+        };
+        let conn_start = Instant::now();
+        let mut last_data = Instant::now();
+        let mut written_conn: i64 = 0;
+        let mut net_dur = Duration::ZERO;
+        let (mut win_bytes, mut win_net_dur) = (0i64, Duration::ZERO);
+        let mut interrupted = false;
+        let pos_at_start = pos;
+
+        'read: while pos <= ce {
+            let fut = resp.chunk();
+            tokio::pin!(fut);
+            loop {
+                let t0 = Instant::now();
+                let r = tokio::time::timeout(Duration::from_millis(500), &mut fut).await;
+                let dt = t0.elapsed();
+                net_dur += dt;
+                win_net_dur += dt;
+                let mut one_done = false;
+                match r {
+                    Ok(Ok(Some(bytes))) => {
+                        one_done = true;
+                        if !bytes.is_empty() {
+                            let remain = ce - pos + 1;
+                            let n = (bytes.len() as i64).min(remain);
+                            let out = if (n as usize) == bytes.len() {
+                                bytes
+                            } else {
+                                bytes.slice(..n as usize)
+                            };
+                            shared.map.lock().unwrap().insert(pos, out);
+                            shared.buffered.fetch_add(n, Ordering::Relaxed);
+                            shared.notify.notify_waiters();
+                            pos += n;
+                            written_conn += n;
+                            win_bytes += n;
+                            last_data = Instant::now();
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        // 封闭 Range 未收满就 EOF：断点续拉剩余部分，不跳过缺口
+                        interrupted = true;
+                        break 'read;
+                    }
+                    Ok(Err(_)) => {
+                        interrupted = true;
+                        break 'read;
+                    }
+                    Err(_) => {}
+                }
+                // 每轮循环（包括收到数据的轮次）都执行看门狗，杜绝细水长流绕过检测
+                let idle = last_data.elapsed();
+                if (written_conn > 0 && idle > Duration::from_secs(5))
+                    || (written_conn == 0 && conn_start.elapsed() > Duration::from_secs(10))
+                {
+                    interrupted = true;
+                    break 'read;
+                }
+                if win_net_dur >= Duration::from_secs(3) {
+                    let spd = win_bytes as f64 / win_net_dur.as_secs_f64();
+                    let had = win_bytes > 0;
+                    win_bytes = 0;
+                    win_net_dur = Duration::ZERO;
+                    if had && slow_abort_bps > 0.0 && spd < slow_abort_bps {
+                        interrupted = true;
+                        break 'read;
+                    }
+                }
+                if one_done {
+                    break;
+                }
+            }
+        }
+        drop(resp);
+        let speed = if net_dur.as_secs_f64() > 0.0 {
+            written_conn as f64 / net_dur.as_secs_f64()
+        } else {
+            0.0
+        };
+        if should_log_chunk(written_conn, net_dur, interrupted) {
+            tracing::info!(
+                fid,
+                pos = pos_at_start,
+                written = written_conn,
+                elapsed_ms = net_dur.as_millis() as u64,
+                aborted = interrupted,
+                speed_mbps = format_args!("{:.2}", speed / 1048576.0),
+                "代理分块拉流"
+            );
+        }
+        if pos > ce {
+            return Ok(());
+        }
+        if pos > pos_at_start {
+            fail_streak = 0;
+        } else {
+            fail_streak += 1;
+        }
+        if fail_streak >= 8 {
+            return Err(format!("分块起始 {pos} 连续 {fail_streak} 次重拉无数据"));
+        }
+        if fail_streak >= 2 {
+            if let Ok(lk) = fetch_link(state, fid, false).await {
+                let _ = refresh_link(state, fid, &lk).await;
+            }
+        }
+        tokio::time::sleep(chunk_retry_delay((fail_streak.saturating_sub(1)).min(4))).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

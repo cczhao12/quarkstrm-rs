@@ -13,3 +13,6 @@ services:
     environment:
       TZ: Asia/Shanghai
       QSTRM_PORT: "28090"
+      # 拉流默认已为 3 路真并发 + 32MiB 预读窗口，一般无需配置；需微调时取消注释：
+      # QSTRM_STREAM_PARALLEL: "3"
+      # QSTRM_STREAM_READAHEAD_MB: "32"

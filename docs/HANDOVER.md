@@ -4,7 +4,7 @@
 
 - 源仓库：原 Go 仓库 `cczhao12/quarkstrm`（公开远端已不可见，旧 Go 版代码/交接书已按用户要求清理，本仓库独立维护）。
 - 目标仓库：`https://github.com/cczhao12/quarkstrm-rs`。
-- 版本号：Cargo 包版本 `0.1.38`（v0.1.36 调整网盘列表列显示规则；v0.1.37 按 Jellyfin 官方规范重构刮削 NFO、本地图片引用、覆盖合并与刮削目标展开，v0.1.37 镜像也已推 GHCR；v0.1.38 合并全部刮削改动并新增二级目录「文件数」非阻塞渐进加载与夸克风控限流优化，NAS 直接更新到 `0.1.38` / `latest` 即可一次拿到全部改动）。二进制版本优先级：编译期环境变量 `QSTRM_VERSION` > `CARGO_PKG_VERSION`。
+- 版本号：Cargo 包版本 `0.1.39`（v0.1.36 调整网盘列表列显示规则；v0.1.37 按 Jellyfin 官方规范重构刮削 NFO、本地图片引用、覆盖合并与刮削目标展开；v0.1.38 新增二级目录「文件数」非阻塞渐进加载与夸克风控限流优化；v0.1.39 重构服务端代理拉流为默认 **3 路真并发预取 + 有序流式下发**并修复慢速看门狗/计时背压混入/长会话不换直链问题，NAS 直接更新到 `0.1.39` / `latest` 即可一次拿到全部改动）。二进制版本优先级：编译期环境变量 `QSTRM_VERSION` > `CARGO_PKG_VERSION`。
 - 行为对齐与定向需求并行：UI 与明确业务规则按用户拍板执行并同步文档。
 - **发包边界（当前仅 Docker）**：只构建并发布 Docker 镜像 `ghcr.io/cczhao12/quarkstrm-rs:{latest,<version>}`，不再发布 Linux/Windows 独立二进制包，不打 `v*` 正式 tag、不发 GitHub Release。
   - 触发方式：修改 `.github/workflows/docker-only.yml`（含默认 `version`）后 push 到 `main` 自动触发；或 Actions 手动 `workflow_dispatch` 指定 `version`。
@@ -45,7 +45,7 @@
       - 落盘文件：剧集根 `tvshow.nfo`（末尾用完整数据一次写出，`runtime` 用匹配剧集正片长均值回填）、`poster.jpg`、`fanart.jpg`、`logo.png`；各匹配季的非空 `dir_rel` 目录写 `season.nfo` 与季 `poster.jpg`；单集 `<stem>.nfo` 与 `<stem>-thumb.jpg`（`stem` 为 STRM 文件 stem）。`out.message` 汇总写入/跳过数、未匹配本地文件示例（前 3 个）与 `season_details` 失败季号。
     - `scrape_movie`：年份搜索无结果时去年份重试；`fill_movie_from_en` 补英文 overview/tagline/海报/背景/images/videos/`english_title`/`belongs_to_collection`（`fill_tv_from_en` 同样补海报/背景/images 与季 `poster_path`）；`find_movie_files` 取目录内直接视频（>1 时过滤 sample/trailer/预告片），为每个电影文件写 `<stem>.nfo`、`<stem>-poster.jpg`、`<stem>-fanart.jpg`，文件夹写一次 `logo.png`，NFO 优先引用本地图片。
 - `src/server/`：
-  - `mod.rs`：中间件 CSRF（非 GET/HEAD/OPTIONS `/api/` 校验 `X-Requested-With: quarkstrm`）与安全响应头、静态资源内嵌、链接缓存、播放会话区间合并与 `begin_play` / `PlayGuard` 进度回调。`AppState` 缓存与限流字段：`probes`（子目录 `has_video`，TTL 300s）、`level2_cache`（目录 `level2` 结果，TTL 300s）、`dir_children`（目录子文件夹 fid 有序列表，TTL 60s）、`file_counts`（文件数缓存，新鲜 TTL 600s / 旧值展示上限 1800s）、`file_count_inflight: Arc<Mutex<HashSet<String>>>`（文件数统计单飞去重）、`file_count_fail: Mutex<HashMap<String, FileFailEntry>>`（失败冷却，`long` 决定 45s / 180s）、`probe_sem: Arc<tokio::sync::Semaphore>`（容量 3，子目录探测与文件数统计共享并发上限）。
+  - `mod.rs`：中间件 CSRF（非 GET/HEAD/OPTIONS `/api/` 校验 `X-Requested-With: quarkstrm`）与安全响应头、静态资源内嵌、链接缓存、播放会话区间合并与 `begin_play` / `PlayGuard` 进度回调。`AppState` 缓存与限流字段：`links`（直链缓存）+ `link_fetch_mu: tokio::sync::Mutex<()>`（v0.1.39 新增，`fetch_link`/`refresh_link` 的单飞锁，跨 `.await` 持有以串行化 `download_url` 调用并做锁内缓存复查）、`probes`（子目录 `has_video`，TTL 300s）、`level2_cache`（目录 `level2` 结果，TTL 300s）、`dir_children`（目录子文件夹 fid 有序列表，TTL 60s）、`file_counts`（文件数缓存，新鲜 TTL 600s / 旧值展示上限 1800s）、`file_count_inflight: Arc<Mutex<HashSet<String>>>`（文件数统计单飞去重）、`file_count_fail: Mutex<HashMap<String, FileFailEntry>>`（失败冷却，`long` 决定 45s / 180s）、`probe_sem: Arc<tokio::sync::Semaphore>`（容量 3，子目录探测与文件数统计共享并发上限）。
   - `api.rs`：全部业务 API、配置部分更新校验、Cookie 临时客户端验证、`ensureBaseURL`、STRM 扫描、重命名与撤销、Jellyfin 通知。
     - `/api/files`（GET）：拉当前目录列表并排序、写 `dir_children` 缓存；`probe != 0` 时调 `is_level2`（`level2_cache` 命中直返；已知 `probes` 有含视频子目录直判 true 零请求；否则最多 12 个未缓存子目录用 `buffer_unordered(3)` + `StreamExt::any` 并发短路径探测，`probe_child_has_video` 先只拉第 1 页、找到视频或页不满即停，第 1 页满 100 无视频才继续翻页；探测失败不写 `probes` 缓存；一旦找到含视频立即短路取消其余在途/节流排队请求）。非一级目录（无直接视频）只调 `fill_cached_file_counts` 填内存缓存（含 10–30 分钟旧值），**绝不在主请求里同步拉子文件夹文件数**；`probe=0` 完全跳过探测与缓存填充（`file_count` 全为 `null`）。
     - `/api/files/file-counts`（GET，v0.1.38 新增）：参数 `fid`（默认 `0`）、`refresh=1`（强制刷新，不受 10 分钟新鲜缓存跳过限制）、`limit`（默认 12，夹取 1..=16）。子文件夹列表优先取 60s `dir_children` 缓存（无缓存才 `list(fid)` 一次并回写）；返回 `counts` 始终包含所有缓存中 30 分钟内的值（含本次新统计出的值）；拉取条件排除 inflight 中、失败冷却期内的项，普通模式只选缺失或超过 10 分钟的项，最多 `limit` 个；用 RAII `InflightGuard` 注册 `file_count_inflight`（客户端断连/axum future drop 也自动清理），`buffer_unordered(2)` 并发统计，每个分页请求持 `probe_sem` permit；`count_child_files` 按页统计 `f.file` 数量（不含子文件夹），`n < 100` 或 `page*100 >= total` 停页（上限 100 页）。失败分类：`is_risk_or_auth`（NoCookie / Unauthorized / status 或 code 429 / message 含「频繁」「验证」「风险」「too many」）记入 180s 冷却并置共享 `risk_stop: AtomicBool` 让尚未发出的同批任务直接返回 `Skipped`（不写失败缓存）；普通失败记 45s 冷却。响应 `{"fid", "counts", "remaining", "cooldown"}`：`remaining` 为仍无 10 分钟新鲜缓存且不在冷却期内的子目录数，`cooldown=true`（发生风控/登录失效）时恒为 `0` 以终止前端自动循环。`file_counts` 超 2000 条先淘汰过期再淘汰最旧 500 条，不再 `clear()`。
@@ -54,14 +54,32 @@
     - `target_keys` / `expand_targets`：`job.only_key` 为空且库根直接含 STRM 时返回库根 `sub` 交由 `expand_targets` 展开。`expand_targets` 规则：末尾段是季目录名且含父路径 → 递归上溯父目录；无子目录 → `[key]`；存在季命名子目录 → 保持 `[key]` 不拆季；直接 STRM 含集数标记 → 保持 `[key]`；纯容器（直接 STRM 数 0）或「库根且无季子目录」→ 递归展开各含 STRM 子目录（空结果兜底 `[key]`）；其余保持 `[key]`。
     - `detect_movie`：直接视频无集数标记；子目录是季目录名、含集数标记视频或含 ≥2 个纯数字集名视频 → TV；根目录平铺且 ≥2 个纯数字名文件过半 → TV；其余判 movie。
     - `LocalLister::fill_map`：`.strm` 虚拟 `file_name` 改为 `{本地磁盘 .strm stem}{网盘原始扩展名}`（无 manifest 时 `{local_stem}.mkv`），保证 NFO `<stem>.nfo` / `<stem>-thumb.jpg` 与磁盘 STRM 文件名完全一致，不再用云端含特殊字符/超长 `m.name` 做 stem。`ScrapeRecord.files` 相对 `rec.key`；`cleanup_record_files` 只删除记录内带 `generated by QuarkStrm` 标记的 NFO（非 QS 标记文件不会被清理误删，覆盖模式则通过 `write_nfo` 直接重写覆盖）。
-  - `stream.rs`：302、HEAD/GET 直连与分块代理、严格封闭 Range、慢连接/空闲中断续传、Retry-After 退避、默认 `QSTRM_STREAM_PARALLEL=1` 顺序自适应块（初始 4MiB、范围 2–16MiB）+ 可选 `QSTRM_STREAM_PARALLEL>1` 批次预取。
+  - `stream.rs`：302、HEAD/GET 直连与分块代理、严格封闭 Range、Retry-After 退避（内置始终生效，封顶 30s；旧文档写的 `QSTRM_STREAM_RETRY_AFTER` 环境变量代码中并不存在，勿再写进文档）。
+    - **拉流路由（v0.1.39）**：`handle_stream` 中 `redirect`（302）、`HEAD`（`proxy_head`）、`rg.fallback`（多段 Range / `bytes=-N` 后缀等）走 `proxy_single` 均保持不变；`parallel = env_i64("QSTRM_STREAM_PARALLEL", 3, 1, 16)`，`parallel > 1` 走新的 **`proxy_concurrent`**（默认 3 路真并发），`parallel == 1` 走 `proxy_chunked`（单路顺序自适应分块，作为退路保留）。
+    - **旧假并发已删除**：旧 `proxy_parallel` 把 `async move` future 存进 `BTreeMap` 后每次 `pop_first().await`（Rust future 惰性，未 spawn/poll 不执行，其余 future 根本没跑，实为串行，且整块 `r.bytes()` 收完才发、重试不读 `Retry-After`、失败静默断流），v0.1.39 已整体删除替换。
+    - **真并发有序流式管道（`proxy_concurrent` / `run_concurrent_pipe` / `conc_worker` / `conc_fetch_block`）**：
+      - 响应前先 `probe_total` + `open_chunk` 首块确认 `206`（`Content-Range` 起点匹配），拿到准确的 `content-type`/`etag`/`last-modified`，`start >= total` 返回 `416`；随后返回 `200`（无 Range）或 `206`（带 Range）与精确 `content-length`/`content-range`，`Body::from_stream(ReceiverStream)` 对外流式输出。
+      - **区间分配**：第 0 块 `[start, first_end]` 固定交给 worker 0 并直接使用已打开的 `first.resp`（避免多 worker 争抢首块导致 `first.resp` 与偏移错位）；其余分块由所有 worker 通过共享 `next_fetch: AtomicI64`（初值为 `first_end + 1`）`fetch_add(chunk_size)` 原子领取互不重叠的 `[cs, ce]` 封闭区间，`chunk_size` 默认 4MiB（`QSTRM_STREAM_PARALLEL_CHUNK_MB`，2–32MiB）。
+      - **有序流式下发**：`ConcShared` 含 `map: StdMutex<BTreeMap<i64, Bytes>>`（key 为片段精确起始字节偏移）、`buffered: AtomicI64`（已入 map 未交付字节数）、`notify: Notify`、`fatal: StdMutex<Option<String>>`。worker 内 `while pos <= ce` 边 `resp.chunk()` 边以精确 `pos` 插入 `map`（插入内存不阻塞客户端），推进局部 `pos`。`run_concurrent_pipe`（在单个 `tokio::spawn` 中）维护 `deliver_pos`：只弹出 `map.pop_first()` 且 key `== deliver_pos` 的片段，防御性 key 不符时塞回并等待；`out_tx`（mpsc 容量 8）`send` 成功后才扣减 `buffered` 并 `notify_waiters()` 唤醒等窗口的 worker，同时在发送侧调 `guard.progress(deliver_pos, n)`（按交付顺序连续推进播放统计）。
+      - **预读窗口背压**：worker 在**领新块之前**循环检查 `buffered >= readahead_bytes`（默认 32MiB，`QSTRM_STREAM_READAHEAD_MB` 4–512MiB），满则 `select!(notify.notified(), sleep(200ms))` 等待。因按块粒度领新，最大驻留内存上界为 `readahead_bytes + nconn × chunk_size`（默认 `32 + 3×4 ≈ 44MiB`）。播放器暂停时窗口一满即停止拉新数据，绝不把整部影片拉下来。
+      - **取消安全（防后台偷跑流量）**：所有 worker 放进 `tokio::task::JoinSet`（句柄归 `run_concurrent_pipe` 独占持有）；发送循环等待时 `select!` 同时监听 `tx.closed()`，且 `tx.send` 在客户端断开时立即返回 `Err`。无论正常读完、客户端断开还是 `fatal` 出错，循环退出后统一 `workers.abort_all()` 并 `join_next` 排空所有任务——`reqwest::Response` 随 future drop 立即关闭全部上游 CDN 连接。
+      - **看门狗与纯网络计时**：单路 `read_chunk_stream` 与并发 `conc_fetch_block` 都把 `Instant` 包在单次 `timeout(500ms, resp.chunk())` 上累加 `net_dur` / `win_net_dur`，并在**每一轮循环末尾**（不论本轮收到数据还是 500ms 超时）检查：首字节 >10s 无数据、有数据后 >5s 无数据、或 `win_net_dur >= 3s` 时窗口速度 `< slow_abort_bps`（默认 `QSTRM_STREAM_ABORT_KBPS=512` KB/s，设 0 关闭慢速中断）→ 立即结束当前连接并**从当前断点 `pos` 重拉**（已写入的字节绝不重下/重发）。这同时修掉了旧代码只在 `Err(_)`（500ms 超时）分支查速度导致细水长流绕过看门狗的问题，以及把 `tx.send` 客户端背压时间计入块耗时/`next_chunk_size` 的口径错误。封闭 Range 提前 `Ok(None)` 或读流 `Err` 也视为未完成中断，从 `pos` 断点续拉。
+      - **重试与失败兜底**：`open_chunk` 单块最多 5 次尝试，优先用 `Retry-After`（`retry_delay` 封顶 30s，无 hint 走 `chunk_retry_delay` 200ms→2s 退避）。`conc_fetch_block` 断点重拉按「零进展次数」累计 `fail_streak`（有任何字节推进即清零），连续 8 次零进展才置 `fatal` 由协调器向客户端发送 `Err(io::Error)` 显式终止响应（让播放器感知断流并自行重试 Range，而不是静默截断冒充 EOF）；`fail_streak >= 2` 时主动 `refresh_link` 换直链。
+      - **直链单飞与轮换**：`fetch_link(state, fid, false)` 读共享 `state.links`（TTL `LINK_TTL_SECS=120s`），缓存未命中/过期时拿 `state.link_fetch_mu`（tokio Mutex）并在锁内二次检查缓存后调 `download_url`；`refresh_link` 同样拿 `link_fetch_mu` 并先检查缓存里是否已存在 `url != old.url` 的新直链（有则直接复用不调 API）。因此多 worker 同时遇到过期/401/403/410 只会产生一次 `download_url` 请求，且同一播放会话内部每 120s 也会自动轮换新直链（worker 每次开新块调 `fetch_link(false)` 获取当前共享直链）。`download_url` API 仍走 `quark/mod.rs` 的 `wait_turn()` ≥120ms 节流（CDN `do_cdn` 本身不走 `wait_turn`）。
+      - **日志字段兼容**：仍打 `tracing::info!(fid, pos, written, elapsed_ms, aborted, speed_mbps, "代理分块拉流")`（`should_log_chunk`：`QSTRM_STREAM_LOG_ALL=1` 或 `aborted` 或 `written<=0` 或速度低于 `QSTRM_STREAM_SLOW_LOG_KBPS`（默认 800KB/s）时记录）。注意 `speed_mbps` 字段名是历史遗留，打印值 `speed / 1048576.0` 实际单位为 **MiB/s**；`elapsed_ms` 为 `net_dur`（纯网络耗时）。
 
-## 4. 已完成验证（Windows MSVC，v0.1.38 本地实测）
+## 4. 已完成验证（Windows MSVC，v0.1.39 本地实测）
 
-- `cargo fmt --all -- --check`：通过。
+- `cargo fmt --check`：通过。
 - `cargo clippy --all-targets --locked -- -D warnings`：零警告通过。
 - `node --check web/app.js`：JS 语法检查通过。
-- `cargo test --locked`：**20 个单元测试 + 1 个完整 HTTP 集成测试 `tests/integration.rs` 全部通过**。
+- `cargo test --locked`：**20 个单元测试 + 1 个完整 HTTP 集成测试 `tests/integration.rs` + 3 个真 TCP 拉流并发集成测试 `tests/stream_concurrency.rs` 全部通过**。
+  - 原有 `tests/integration.rs` 在默认 `QSTRM_STREAM_PARALLEL=3`（未显式设环境变量）下直接跑过全部 `/s/` 断言（200/206、`content-length`、`content-range`、精确字节、所有 CDN Range 均为封闭区间、同一播放只记 1 条 `recent_plays`）。
+  - 新增 `tests/stream_concurrency.rs`（`ENV_LOCK` 串行化环境变量修改，起真实 localhost TCP QS 服务 + 可控限速/429/403/慢流 mock 夸克服务，用 `reqwest` 真实 HTTP 流读取）：
+    1. `concurrent_true_parallel_order_and_link_dedup`：32MiB Range（2MiB 分块、3 路）验证**同时在飞 CDN 连接 `max_active >= 3`**（证明真并发）、32MiB 输出字节与伪随机模式逐字节一致；模拟缓存的 v1 直链全部返回 `403` 后多路并发重试，**全程 `download_url` 调用 ≤3 次**（验证 `link_fetch_mu` 单飞去重）且流恢复完整正确；注入一次 `429 + Retry-After: 1` 验证客户端确实等待 ≥0.95s 后才收到完整数据。
+    2. `readahead_window_pauses_and_disconnect_aborts_upstream`：128MiB 文件 + `READAHEAD_MB=8`，客户端先读 1MiB 后暂停，稳定后连续观察 1s 上游新拉字节增量 ≤4MiB（排除初始填充与内核 socket 缓冲残留）且已拉总量远小于全片（未无限预读）；恢复读取后完整收满 128MiB 且逐字节正确；另起请求读 512KiB 后直接 `drop` 响应断开连接，验证上游活跃 CDN 连接在 4s 内降到 **0** 且 `served_bytes` 完全停止增长。
+    3. `trickle_slow_worker_does_not_block_others_and_recovers`：6MiB 偏移处首条连接按每 150ms 发 12KiB（约 80KB/s，远小于 500ms 超时阈值但低于 512KB/s 慢速阈值）细水长流，验证客户端未读数据情况下 1.2s 时上游最大已拉偏移 ≥10MiB（证明其它 worker 已越过 `[6,8)` 慢块并发拉取后续区间）、最终 24MiB 字节严格正确、且总 Range 请求数 ≥14（证明慢连接确实被看门狗掐断并发生了断点重连）。
+  - v0.1.38 及之前的功能测试覆盖回顾：
   - 刮削相关覆盖：4 种 NFO 构建器严格单根 XML 与字段/trailer 反转义断言、本地图引用、非覆盖补缺合并、无根旧 NFO 整份替换、覆盖模式覆盖 TMM NFO 并保留 `dateadded`、占位标题、目录季号、跨季隔离、英文兜底与翻译、电影兜底、`expand_targets` 与 `LocalLister` stem/类型判定。
   - 文件数与风控覆盖（mock `/file/sort` 已升级为支持 `_page`/`_size` 真实切片分页并记录请求日志 `sort_calls`）：
     - `/api/files` 冷缓存返回 `file_count=null` 不阻塞，`level2=true`；调 `/api/files/file-counts` 后返回精确 counts 且主请求再次读取时能带出缓存；
@@ -74,7 +92,7 @@
 ## 5. 环境变量与运行参数
 
 - 启动参数：`QSTRM_PORT`（默认 28090）、`QSTRM_DATA`（默认 `data`）、`QSTRM_STRM_DIR`（默认 `strm`）。
-- 拉流：`QSTRM_STREAM_PARALLEL`（默认 `1`，建议保持 1 顺序分块）、`QSTRM_STREAM_RETRY_AFTER`（默认开）、`QSTRM_STREAM_LOG_ALL`（默认关）。
+- 拉流：`QSTRM_STREAM_PARALLEL`（v0.1.39 起**默认 `3`**，范围 1–16；`>=2` 走真并发有序预取，设为 `1` 退回单路 `proxy_chunked` 顺序分块）、`QSTRM_STREAM_READAHEAD_MB`（默认 `32`，4–512 MiB，预读窗口）、`QSTRM_STREAM_PARALLEL_CHUNK_MB`（默认 `4`，2–32 MiB，并发块大小）、`QSTRM_STREAM_ABORT_KBPS`（默认 `512`，慢速中断阈值 KB/s，0 关闭）、`QSTRM_STREAM_CHUNK_MB`（默认 `16` MiB，仅单路模式）、`QSTRM_STREAM_SLOW_LOG_KBPS`（默认 `800`，慢块日志阈值）、`QSTRM_STREAM_LOG_ALL`（默认 `0` 关）。`Retry-After` 内置默认生效（封顶 30s），不存在 `QSTRM_STREAM_RETRY_AFTER` 环境变量。
 - 刮削开关与选项沿用配置/任务接口：`scrape`（TMDB 刮削默认关闭，需配置 TMDB Key 开启）、`force_overwrite` / 任务 `force`（覆盖模式）、`pick_images`（下载图片）、手动 TMDB ID / 搜索词等。
 
 ## 6. 已知边界 / NAS 实测与使用注意
@@ -93,3 +111,8 @@
    - 缓存新鲜期 10 分钟内，网盘里手动增删文件不会立即反映在文件数上（旧值最长展示 30 分钟后台刷新）；点右上角「刷新」立即强制重算（`refresh=1`）。
    - 用户正在按「文件数」排序时，每批数字回填后列表会重排一次（保留窗口纵向滚动位置）；按名称/修改时间排序时只原地改单元格文字，不重排不闪动。
    - 不要改回在 `/api/files` 里同步 `await` 文件数统计（那正是 v0.1.36 首屏慢的根源）。
+10. **拉流并发实测背景与边界（v0.1.39）**：
+    - 用户 NAS（非夸克 SVIP）实测：单路冷区间约 3.2–4.3 MiB/s，同一条长会话持续拉流会被压到约 0.3–0.4 MiB/s，热区间重拉约 12 MiB/s（夸克侧边缘缓存变热，非 QS 缓存——QS 磁盘上**不存任何视频数据**，`/app/data` 只有 `secret.key`/`config.json`/`state.json`/`renames.json`）；3 路并发拉不同冷区间实测聚合约 11.24 MiB/s 不摊薄。夸克具体限速策略与阈值为实测推断，不要对用户说成官方公开规则。
+    - 用户观看端为 Jellyfin ATV 客户端；日志里 `ua: "Lavf/62.12.103"` 是 FFmpeg/libavformat（可能来自 Infuse 内嵌 FFmpeg 或 Jellyfin 服务端 ffmpeg 拉流/转码，不要对用户断言死具体哪一个），部分记录也有 `okhttp`/`libmpv`。
+    - 新管道峰值内存上界约为 `QSTRM_STREAM_READAHEAD_MB + nconn × QSTRM_STREAM_PARALLEL_CHUNK_MB`（默认约 44MiB/播放会话，加上 `out_tx` 通道 8 段与少量内核缓冲）；`begin_play` 按 fid 归并播放会话（6h 内非从头重播复用 session），并发 worker 的 `guard.progress` 统一在协调器按序交付时调用，播放完成度口径不变。
+    - 若 NAS 实测个别线路对默认并发更敏感（如出现 429 频率升高），先保持 `Retry-After` 与单飞节流不动，可将 compose 里 `QSTRM_STREAM_PARALLEL` 调为 `"2"`（`"1"` 为单路退路）。
