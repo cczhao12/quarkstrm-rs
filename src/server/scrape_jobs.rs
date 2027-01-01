@@ -96,6 +96,7 @@ async fn run_api(state: &Arc<AppState>, req: Request<Body>) -> Response {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
+    let force = v.get("force").and_then(Value::as_bool).unwrap_or(false);
     let libs = if !id.is_empty() {
         match find_lib(state, id) {
             Some(l) => vec![l],
@@ -112,7 +113,7 @@ async fn run_api(state: &Arc<AppState>, req: Request<Body>) -> Response {
         vec![Job {
             libs,
             only_key: String::new(),
-            force: false,
+            force,
         }],
         None,
     ) {
@@ -177,12 +178,13 @@ async fn refresh_api(state: &Arc<AppState>, req: Request<Body>) -> Response {
     let Some(lib) = lib_for_key(state, &key) else {
         return err_json(404, "未找到该目录所属的媒体库");
     };
+    let force = v.get("force").and_then(Value::as_bool).unwrap_or(false);
     match start_jobs(
         state.clone(),
         vec![Job {
             libs: vec![lib],
             only_key: key,
-            force: true,
+            force,
         }],
         None,
     ) {
@@ -218,12 +220,13 @@ async fn folder_api(state: &Arc<AppState>, req: Request<Body>) -> Response {
     if !dir_has_strm(&state.st.strm_dir().join(&key), 4) {
         return err_json(400, "该目录还没有生成 STRM，请先点「生成STRM」");
     }
+    let force = v.get("force").and_then(Value::as_bool).unwrap_or(false);
     match start_jobs(
         state.clone(),
         vec![Job {
             libs: vec![lib],
             only_key: key.clone(),
-            force: false,
+            force,
         }],
         None,
     ) {

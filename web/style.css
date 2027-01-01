@@ -268,6 +268,31 @@ details.help li{margin:3px 0}
 .radio-card input{margin-top:3px}
 .radio-card .t{font-weight:650;font-size:13.5px}
 .radio-card .d{font-size:12.5px;color:var(--muted);margin-top:2px}
+
+/* ---------- 设置页：播放方式分段选择 ---------- */
+.seg-group{display:flex;gap:4px;padding:4px;background:var(--panel-2);border:1px solid var(--line);border-radius:12px}
+.seg-item{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;gap:7px;padding:9px 8px;border-radius:9px;cursor:pointer;position:relative;
+  font-weight:600;font-size:13px;color:var(--muted);transition:background .18s,color .18s,box-shadow .18s;white-space:nowrap;-webkit-tap-highlight-color:transparent}
+.seg-item input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+.seg-item:hover{color:var(--text)}
+.seg-item.on{background:var(--panel);color:var(--brand);box-shadow:0 1px 2px rgba(15,23,42,.08),0 2px 10px rgba(37,99,235,.16)}
+.seg-dot{width:13px;height:13px;border-radius:50%;border:1.5px solid currentColor;flex-shrink:0;position:relative;opacity:.5;transition:opacity .18s}
+.seg-item.on .seg-dot{opacity:1}
+.seg-item.on .seg-dot::after{content:"";position:absolute;inset:2px;border-radius:50%;background:currentColor}
+.seg-tag{font-size:10.5px;font-weight:650;line-height:1.6;padding:0 6px;border-radius:999px;background:var(--brand-soft);color:var(--brand);border:1px solid rgba(37,99,235,.22)}
+.seg-item.on .seg-tag{background:var(--brand);color:#fff;border-color:transparent}
+.seg-desc{margin-top:8px;padding:8px 12px;border-radius:10px;background:var(--panel-2);border:1px solid var(--line);font-size:12px;line-height:1.6;color:var(--muted)}
+.seg-desc b{color:var(--text);font-weight:650;margin-right:6px}
+@media (max-width:640px){
+  .seg-group{flex-direction:column}
+  .seg-item{justify-content:flex-start;padding:9px 12px}
+}
+/* 刮削页「覆盖已有元数据」勾选胶囊 */
+.check-chip{display:inline-flex;align-items:center;gap:7px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);cursor:pointer;
+  font-size:12.5px;font-weight:600;color:var(--muted);user-select:none;transition:border-color .15s,color .15s,background .15s;white-space:nowrap}
+.check-chip:hover{border-color:var(--brand);color:var(--text)}
+.check-chip input{margin:0;accent-color:var(--brand);width:14px;height:14px}
+.check-chip:has(input:checked){border-color:var(--brand);background:var(--brand-soft);color:var(--brand)}
 /* ---------- 右键菜单 ---------- */
 .ctx-menu{position:fixed;z-index:300;background:var(--panel);border:1px solid var(--line);border-radius:12px;
   box-shadow:0 16px 40px rgba(15,23,42,.22);padding:6px;min-width:172px;display:flex;flex-direction:column;gap:2px}

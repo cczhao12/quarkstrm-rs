@@ -109,7 +109,8 @@ async fn put_config(state: &Arc<AppState>, req: Request<Body>) -> Response {
     let mut next = state.st.config();
     let mut new_strm_dir: Option<String> = None;
     if let Some(v) = body.get("public_base_url").and_then(Value::as_str) {
-        let b = v.trim().trim_end_matches('/');
+        let norm = ensure_scheme(v);
+        let b = norm.trim().trim_end_matches('/');
         if !b.is_empty() {
             match url::Url::parse(b) {
                 Ok(u)
@@ -164,7 +165,8 @@ async fn put_config(state: &Arc<AppState>, req: Request<Body>) -> Response {
         next.scrape_api_key.clear();
     }
     if let Some(s) = body.get("jellyfin_url").and_then(Value::as_str) {
-        let u = s.trim().trim_end_matches('/');
+        let norm = ensure_scheme(s);
+        let u = norm.trim().trim_end_matches('/');
         if !u.is_empty() && !valid_http_url(u) {
             return err_json(400, "Jellyfin 地址格式不正确");
         }
@@ -187,7 +189,7 @@ async fn put_config(state: &Arc<AppState>, req: Request<Body>) -> Response {
         .unwrap_or(false)
     {
         next.jellyfin_api_key.clear();
-        if !next.jellyfin_api_key.is_empty() {}
+        next.jellyfin_notify = false;
     }
     if let Some(d) = new_strm_dir {
         if let Err(e) = state.st.set_strm_dir(&d) {
@@ -203,6 +205,16 @@ async fn put_config(state: &Arc<AppState>, req: Request<Body>) -> Response {
         return err_json(500, e.to_string());
     }
     json_response(200, &build_config(state))
+}
+
+// ensure_scheme 用户常省略 http://（如 192.168.6.4:18096），自动补全后再校验。
+fn ensure_scheme(s: &str) -> String {
+    let s = s.trim();
+    if s.is_empty() || s.contains("://") {
+        s.to_string()
+    } else {
+        format!("http://{s}")
+    }
 }
 
 fn valid_http_url(s: &str) -> bool {

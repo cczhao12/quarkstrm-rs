@@ -143,6 +143,13 @@ function copyText(text) {
 function defaultRename() {
   return { seq: 0, fid: '', folder_name: '', folder_path: '', series: '', season: '', plan: null, warning: '', loading: false, error: '', checked: {}, edits: {}, applied: null, applying: false, history: [] };
 }
+// 刮削「覆盖已有元数据（重新刮削）」勾选项：存浏览器本地，刮削页与网盘目录页的「刮削」共用。
+function loadScrapeForce() {
+  try { return localStorage.getItem('qs.scrape.force') === '1'; } catch (e) { return false; }
+}
+function saveScrapeForce(v) {
+  try { localStorage.setItem('qs.scrape.force', v ? '1' : '0'); } catch (e) {}
+}
 // 网盘目录排序偏好按目录 fid 存 localStorage，刷新/重开页面后保持。
 function loadFileSorts() {
   try {
@@ -168,7 +175,7 @@ var state = {
   ctxMenu: null,
   picker: { open: false, loading: false, error: '', entries: [], trail: [{ fid: '0', name: '夸克网盘' }] },
   rename: defaultRename(),
-  scrape: { loaded: false, loading: false, running: false, enabled: false, keySet: false, proxy: '', items: [], error: '', timer: null, sort: { key: 'updated_at', dir: 'desc' }, expanded: {} },
+  scrape: { loaded: false, loading: false, running: false, enabled: false, keySet: false, proxy: '', items: [], error: '', timer: null, sort: { key: 'updated_at', dir: 'desc' }, expanded: {}, force: loadScrapeForce() },
   settings: { base: '', strmDir: '', play_mode: 'proxy', interval: '30', cookieDraft: '', scrapeEnabled: false, scrapeProxy: '', jellyfinUrl: '', jellyfinKeyDraft: '', jellyfinNotify: false },
   confirm: null,
   editLib: null,
@@ -206,6 +213,8 @@ function enterApp() {
 function reloadConfig(render) {
   return api('GET', '/api/config').then(function (cfg) {
     state.config = cfg;
+    // 不在设置页时才用服务端配置回填设置表单，避免覆盖用户正在编辑但尚未保存的内容
+    if (state.view !== 'settings') syncSettingsFromConfig();
     if (render !== false) renderApp();
     return cfg;
   }).catch(function () {});
@@ -742,8 +751,9 @@ function scrapeForFolder(fid, name, btn) {
     return;
   }
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span>刮削中…'; }
-  api('POST', '/api/scrape/folder', { library_id: lib.id, sub_name: subName }).then(function () {
-    toast('已开始刮削「' + name + '」，完成后可在「刮削」页查看', 'ok');
+  var force = !!state.scrape.force;
+  api('POST', '/api/scrape/folder', { library_id: lib.id, sub_name: subName, force: force }).then(function () {
+    toast('已开始刮削「' + name + '」' + (force ? '（覆盖已有元数据）' : '') + '，完成后可在「刮削」页查看', 'ok');
     state.scrape.loaded = false;
   }).catch(function (err) {
     toast(err.message, 'err');
@@ -752,8 +762,8 @@ function scrapeForFolder(fid, name, btn) {
   });
 }
 // batchScrapeSelected 批量刮削勾选的文件夹（仅二级目录页面可用）：一次提交，后台按顺序逐个刮削。
-// force=true 时为「批量重新刮削」：全量覆盖式重刮（等同刮削页的「重新刮削」，先删本程序写过的文件再重抓）。
-function batchScrapeSelected(force) {
+// 是否覆盖已有元数据跟随「刮削」页的「覆盖已有元数据（重新刮削）」勾选项（state.scrape.force）。
+function batchScrapeSelected() {
   var f = state.files;
   if (!f.level2 || f.batchBusy) return;
   var items = Object.keys(f.selected || {}).map(function (k) { return f.selected[k]; }).filter(function (x) { return x.dir; });
@@ -773,13 +783,13 @@ function batchScrapeSelected(force) {
     }
   });
   if (missing) { toast('「' + missing + '」尚未生成 STRM，请先点「批量生成STRM」', 'warn'); return; }
-  var busyKey = force ? 'rescrape' : 'scrape';
-  f.batchBusy = busyKey;
+  var force = !!state.scrape.force;
+  f.batchBusy = 'scrape';
   renderApp();
-  api('POST', '/api/scrape/folders', { items: reqItems, force: !!force }).then(function (res) {
+  api('POST', '/api/scrape/folders', { items: reqItems, force: force }).then(function (res) {
     f.batchBusy = '';
     state.scrape.loaded = false;
-    toast('已开始' + (force ? '批量重新刮削（覆盖式）' : '批量刮削') + ' ' + (res.count || reqItems.length) + ' 个目录，完成后可在「刮削」页查看', 'ok');
+    toast('已开始' + (force ? '批量刮削（覆盖已有元数据）' : '批量刮削（只补缺失）') + ' ' + (res.count || reqItems.length) + ' 个目录，完成后可在「刮削」页查看', 'ok');
     renderApp();
   }).catch(function (err) {
     f.batchBusy = '';
@@ -817,8 +827,7 @@ function pageFiles() {
   }).join('') + '</div><div class="row">' +
     (!renameOpen && hasDirectVideo ? '<button class="btn primary sm" data-action="rename-open">' + icon('wand') + '智能重命名</button>' : '') +
     (!renameOpen && selCount ? '<span class="hint">已选 ' + selCount + ' 项</span>' +
-      (level2 ? '<button class="btn primary sm" data-action="files-rescrape-selected"' + (f.batchBusy ? ' disabled' : '') + ' title="全量覆盖式重新刮削（等同刮削页的「重新刮削」）：先删除本程序写过的 NFO/图片再重新抓取">' + (f.batchBusy === 'rescrape' ? '<span class="spin"></span>提交中…' : icon('refresh') + '批量重新刮削（' + selDirCount + '）') + '</button>' +
-        '<button class="btn primary sm" data-action="files-scrape-selected"' + (f.batchBusy ? ' disabled' : '') + '>' + (f.batchBusy === 'scrape' ? '<span class="spin"></span>提交中…' : icon('scrape') + '批量刮削（' + selDirCount + '）') + '</button>' +
+      (level2 ? '<button class="btn primary sm" data-action="files-scrape-selected" title="' + (state.scrape.force ? '已勾选「覆盖已有元数据」：批量刮削会覆盖式重新刮削' : '只补缺失的元数据；在「刮削」页可勾选「覆盖已有元数据」') + '"' + (f.batchBusy ? ' disabled' : '') + '>' + (f.batchBusy === 'scrape' ? '<span class="spin"></span>提交中…' : icon('scrape') + '批量刮削（' + selDirCount + '）') + '</button>' +
         '<button class="btn primary sm" data-action="files-gen-selected"' + (f.batchBusy ? ' disabled' : '') + '>' + (f.batchBusy === 'gen' ? '<span class="spin"></span>生成中 ' + Math.min((f.batchDone || 0) + 1, f.batchTotal || 1) + '/' + (f.batchTotal || 1) + '…' : icon('refresh') + '批量生成STRM（' + selDirCount + '）') + '</button>' : '') +
       '<button class="btn danger sm" data-action="files-delete-selected"' + (f.batchBusy ? ' disabled' : '') + '>' + icon('trash') + '删除所选（' + selCount + '）</button>' : '') +
     '</div></div>');
@@ -1350,8 +1359,10 @@ function scrapeStatusBadge(st) {
 function pageScrape() {
   var sc = state.scrape;
   var h = [];
-  h.push('<div class="page-head"><div><h1>刮削</h1><p class="sub">仅使用 TMDB 免费 API，为已生成的 STRM 目录补齐缺失的 NFO 与图片。只补缺、不覆盖已有文件；清理也只删除本程序生成的文件。</p></div>' +
+  h.push('<div class="page-head"><div><h1>刮削</h1><p class="sub">仅使用 TMDB 免费 API，为已生成的 STRM 目录补齐 NFO 与图片。默认只补缺失的元数据、不覆盖已有文件；勾选右上角「覆盖已有元数据」后，点「刮削」会先清理本程序为该目录写过的 NFO/图片再重新抓取（等同原来的重新刮削）。</p></div>' +
     '<div class="head-actions">' +
+    '<label class="check-chip" title="勾选后「刮削」= 重新刮削：先删除本程序为该目录写过的 NFO / 图片，再覆盖式重新抓取；不勾选则只补缺失的元数据">' +
+      '<input type="checkbox" id="scrape-force"' + (sc.force ? ' checked' : '') + '><span>覆盖已有元数据（重新刮削）</span></label>' +
     (sc.items.length ? '<button class="btn ghost" data-action="scrape-cleanup-all"' + (sc.running ? ' disabled' : '') + '>' + icon('trash') + '清理全部</button>' : '') +
     '<button class="btn primary" data-action="scrape-run"' + (sc.running || !sc.keySet ? ' disabled' : '') + '>' + (sc.running ? '<span class="spin"></span>刮削中…' : icon('scrape') + '开始刮削') + '</button>' +
     '</div></div>');
@@ -1413,7 +1424,7 @@ function pageScrape() {
       '<td class="nowrap">' + (it.files ? '<span class="badge ok">' + it.files + ' 个</span>' : '<span class="muted small">0</span>') + '</td>' +
       '<td><div class="t-actions">' +
         '<button class="btn ghost sm" data-action="scrape-match-open" data-key="' + esc(it.key) + '"' + (sc.running ? ' disabled' : '') + '>' + icon('edit') + '指定ID</button>' +
-        '<button class="btn primary sm" data-action="scrape-refresh" data-key="' + esc(it.key) + '"' + (sc.running ? ' disabled' : '') + '>' + icon('refresh') + '重新刮削</button>' +
+        '<button class="btn primary sm" data-action="scrape-item" data-key="' + esc(it.key) + '"' + (sc.running ? ' disabled' : '') + '>' + icon('scrape') + '刮削</button>' +
         (it.files ? '<button class="btn ghost sm" data-action="scrape-cleanup" data-key="' + esc(it.key) + '"' + (sc.running ? ' disabled' : '') + '>' + icon('trash') + '清理</button>' : '') +
       '</div></td></tr>');
     if (open) {
@@ -1470,10 +1481,17 @@ function openScrapeMatch(key) {
         '<div class="field mt12"><label>TMDB ID（填 0 恢复自动匹配）</label><input class="input" id="sm-id" type="number" min="0" step="1" value="' + esc(it.manual_id || it.matched_id || '') + '" placeholder="例如 1368337" autocomplete="off"></div>' +
         '<div class="hint mt8">到 themoviedb.org 搜索作品，页面地址里的数字（如 /movie/1368337）或链接中的数字就是 TMDB ID。保存后会删除本程序此前为该目录生成的元数据并按新 ID 重新刮削；已有文件（如 TMM 生成的）不会被覆盖。</div>' +
       '</div>' +
-      '<div class="modal-foot"><button class="btn ghost" data-action="modal-close">取消</button><button class="btn primary" data-action="scrape-match-save" data-key="' + esc(key) + '">保存并重新刮削</button></div>' +
+      '<div class="modal-foot"><button class="btn ghost" data-action="modal-close">取消</button><button class="btn primary" data-action="scrape-match-save" data-key="' + esc(key) + '">保存并刮削</button></div>' +
     '</div></div>';
   setTimeout(function () { var el = $('sm-id'); if (el) { el.focus(); el.select(); } }, 40);
 }
+
+// PLAY_MODES 播放方式选项：设置页用分段选择器展示，选中项的说明显示在下方。
+var PLAY_MODES = [
+  { v: 'proxy', t: '服务端代理', tag: '推荐', d: 'QuarkStrm 从夸克取流再转发给 Jellyfin，不需要 VIP、兼容性最好；流量经过本机上下行，内置分块新连接加速。' },
+  { v: 'redirect', t: '302 直连', tag: '', d: '服务端 302 重定向到夸克 CDN，由播放器直接取流，不占本机带宽；适合有夸克 SVIP 且播放器能跟随直链的客户端，CDN 校验 Cookie/UA 可能 403。' },
+  { v: 'hls', t: '转码 HLS', tag: '', d: '走夸克官方在线播放通道 /file/v2/play 的转码流（优先 4K 档，H.264+AAC，经本机带 Cookie 代理播放列表与分片）。适合 /file/download 下载直链被夸克限速几十 KB/s 时在线看片；无需重新生成 STRM。注意为夸克服务端转码画质，非原始 H.265 原文件字节。可用 QSTRM_HLS_RESOLUTION 指定 4k/super/high/low 档位。' }
+];
 
 // ---------------- 设置 ----------------
 function pageSettings() {
@@ -1505,11 +1523,20 @@ function pageSettings() {
   h.push('<div class="set-grid">');
   h.push('<div class="field"><label>基础地址（写入 .strm 的访问地址）</label><input class="input" id="set-base" value="' + esc(s.base) + '" placeholder="http://192.168.1.10:28090"><div class="hint">必须是 Jellyfin 服务器能访问到的 QuarkStrm 地址（局域网 IP + 端口）；留空时首次生成按当前访问地址自动填写。</div></div>');
   h.push('<div class="field"><label>STRM 输出目录</label><input class="input" id="set-strm" value="' + esc(s.strmDir) + '" placeholder="/vol1/1000/media/strm"><div class="hint">QuarkStrm 进程（或容器）内可写的<b>绝对路径</b>。Docker 部署先在 compose 把 NAS 目录挂进容器（如 <code>/vol1/1000/media/strm:/media/strm</code>），这里填容器内路径（如 <code>/media/strm</code>），并让 Jellyfin 指向同一目录；修改后需重新生成。</div></div>');
-  h.push('<div class="field span-2"><label>播放方式</label><div class="radio-cards">' +
-    '<label class="radio-card ' + (s.play_mode === 'proxy' ? 'on' : '') + '"><input type="radio" name="play_mode" value="proxy"' + (s.play_mode === 'proxy' ? ' checked' : '') + '><div><div class="t">服务端代理（推荐）</div><div class="d">QuarkStrm 从夸克取流再转发给 Jellyfin，不需要 VIP、兼容性最好；流量经过本机上下行，内置分块新连接加速。</div></div></label>' +
-    '<label class="radio-card ' + (s.play_mode === 'redirect' ? 'on' : '') + '"><input type="radio" name="play_mode" value="redirect"' + (s.play_mode === 'redirect' ? ' checked' : '') + '><div><div class="t">302 直连</div><div class="d">服务端 302 重定向到夸克 CDN，由播放器直接取流，不占本机带宽；适合有夸克 SVIP 且播放器能跟随直链的客户端，CDN 校验 Cookie/UA 可能 403。</div></div></label>' +
-    '<label class="radio-card ' + (s.play_mode === 'hls' ? 'on' : '') + '"><input type="radio" name="play_mode" value="hls"' + (s.play_mode === 'hls' ? ' checked' : '') + '><div><div class="t">转码 HLS（绕开下载限速）</div><div class="d">走夸克官方在线播放通道 /file/v2/play 的转码流（优先 4K 档，H.264+AAC，经本机带 Cookie 代理播放列表与分片）。适合 /file/download 下载直链被夸克限速几十 KB/s 时在线看片；无需重新生成 STRM。注意为夸克服务端转码画质，非原始 H.265 原文件字节。可用 QSTRM_HLS_RESOLUTION 指定 4k/super/high/low 档位。</div></div></label>' +
-    '</div></div>');
+  var curMode = PLAY_MODES[0];
+  PLAY_MODES.forEach(function (m) { if (m.v === s.play_mode) curMode = m; });
+  h.push('<div class="field span-2"><label>播放方式</label>' +
+    '<div class="seg-group" role="radiogroup" aria-label="播放方式">' +
+    PLAY_MODES.map(function (m) {
+      var on = s.play_mode === m.v;
+      return '<label class="seg-item' + (on ? ' on' : '') + '">' +
+        '<input type="radio" name="play_mode" value="' + m.v + '"' + (on ? ' checked' : '') + '>' +
+        '<span class="seg-dot"></span><span class="seg-name">' + m.t + '</span>' +
+        (m.tag ? '<span class="seg-tag">' + m.tag + '</span>' : '') +
+        '</label>';
+    }).join('') +
+    '</div>' +
+    '<div class="seg-desc"><b>' + curMode.t + (curMode.tag ? ' · ' + curMode.tag : '') + '</b>' + esc(curMode.d) + '</div></div>');
   h.push('<div class="field"><label>自动生成间隔（分钟，0 为关闭）</label><input class="input" id="set-interval" type="number" min="0" max="1440" value="' + esc(s.interval) + '"><div class="hint">后台定时重新生成已启用的媒体库，同步夸克里的新增/删除视频（只读网盘，不会改动夸克文件）；填 0 关闭，仍可随时手动点「生成STRM」。</div></div>');
   h.push('<div class="field"><label>Jellyfin 地址</label><input class="input" id="set-jellyfin-url" value="' + esc(s.jellyfinUrl) + '" placeholder="http://192.168.6.4:18096"><div class="hint">Jellyfin 服务端地址，需能从 QuarkStrm（或容器）访问。</div></div>');
   h.push('<div class="field"><label>Jellyfin API Key</label><div class="input-row"><input class="input" id="set-jellyfin-key" type="password" autocomplete="off" value="' + esc(s.jellyfinKeyDraft || '') + '" placeholder="' + (c.jellyfin_key_set ? '已保存（留空保持不变）' : 'Jellyfin 后台 → 控制台 → API 密钥 → 新建') + '">' +
@@ -1569,7 +1596,8 @@ function clearScrapeKey() {
       api('PUT', '/api/config', { scrape_clear_key: true }).then(function (cfg) {
         state.config = cfg;
         state.settings.scrapeKeyDraft = '';
-        syncSettingsFromConfig();
+        state.settings.scrapeEnabled = cfg.scrape_enabled === true;
+        state.settings.scrapeProxy = cfg.scrape_proxy || '';
         toast('已清除 TMDB API Key', 'ok');
         renderApp();
       }).catch(function (err) { toast(err.message, 'err'); });
@@ -1586,7 +1614,8 @@ function clearJellyfinKey() {
       api('PUT', '/api/config', { jellyfin_clear_key: true }).then(function (cfg) {
         state.config = cfg;
         state.settings.jellyfinKeyDraft = '';
-        syncSettingsFromConfig();
+        state.settings.jellyfinNotify = cfg.jellyfin_notify === true;
+        state.settings.jellyfinUrl = cfg.jellyfin_url || '';
         toast('已清除 Jellyfin API Key', 'ok');
         renderApp();
       }).catch(function (err) { toast(err.message, 'err'); });
@@ -1607,7 +1636,9 @@ function saveScrapeSettings() {
   api('PUT', '/api/config', payload).then(function (cfg) {
     state.config = cfg;
     state.settings.scrapeKeyDraft = '';
-    syncSettingsFromConfig();
+    // 只回填自动刮削字段：不要重置本卡片里尚未保存的基础地址 / Jellyfin 等编辑
+    state.settings.scrapeEnabled = cfg.scrape_enabled === true;
+    state.settings.scrapeProxy = cfg.scrape_proxy || '';
     state.scrape.loaded = false;
     toast('自动刮削设置已保存', 'ok');
     renderApp();
@@ -1616,27 +1647,38 @@ function saveScrapeSettings() {
     if (btn) { btn.disabled = false; btn.innerHTML = icon('key') + '保存自动刮削设置'; }
   });
 }
+// normHttpUrl 用户常省略 http://，自动补全以免后端校验失败导致整张卡片都保存不了。
+function normHttpUrl(v) {
+  v = String(v == null ? '' : v).trim();
+  if (v && v.indexOf('://') < 0) v = 'http://' + v;
+  return v;
+}
 function saveSettings() {
-  var base = ($('set-base') || {}).value || '';
+  var base = normHttpUrl(($('set-base') || {}).value || '');
   var interval = parseInt(($('set-interval') || {}).value, 10);
   var strmDir = (($('set-strm') || {}).value || '').trim();
   if (isNaN(interval) || interval < 0) interval = 0;
   var oldDir = (state.config && state.config.strm_dir) || '';
   var dirChanged = strmDir !== '' && strmDir !== oldDir;
-  var jfUrl = (($('set-jellyfin-url') || {}).value || '').trim();
+  var jfUrl = normHttpUrl(($('set-jellyfin-url') || {}).value || '');
   var jfKey = (($('set-jellyfin-key') || {}).value || '').trim();
   var jfNotify = !!($('set-jellyfin-notify') && $('set-jellyfin-notify').checked);
   var jfKeySet = !!(state.config && state.config.jellyfin_key_set);
+  // 播放方式以当前选中的单选项为准（state 可能滞后）
+  var pmEl = document.querySelector('input[name="play_mode"]:checked');
+  var playMode = (pmEl && pmEl.value) || state.settings.play_mode || 'proxy';
   if (jfNotify && (!jfUrl || (!jfKeySet && !jfKey))) { toast('开启通知 Jellyfin 扫盘前请先填写 Jellyfin 地址和 API Key', 'warn'); return; }
   // 只提交本卡片的字段：后端按字段部分更新，不会影响自动刮削等其它配置
-  var payload = { public_base_url: base, play_mode: state.settings.play_mode, scan_interval_min: interval, jellyfin_url: jfUrl, jellyfin_notify: jfNotify };
+  var payload = { public_base_url: base, play_mode: playMode, scan_interval_min: interval, jellyfin_url: jfUrl, jellyfin_notify: jfNotify };
   if (strmDir !== '') payload.strm_dir = strmDir;
   if (jfKey) payload.jellyfin_api_key = jfKey;
   state.settings.base = base;
   state.settings.strmDir = strmDir;
+  state.settings.play_mode = playMode;
   state.settings.interval = String(interval);
   state.settings.jellyfinUrl = jfUrl;
   state.settings.jellyfinNotify = jfNotify;
+  state.settings.jellyfinKeyDraft = jfKey;
   var btn = $('save-settings-btn');
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 保存中…'; }
   api('PUT', '/api/config', payload).then(function (cfg) {
@@ -1884,7 +1926,7 @@ function enterDir(fid, name) {
   loadFiles(fid);
 }
 
-// runScrapeAction 发起一次刮削类 POST（开始 / 重新刮削 / 指定 ID），统一处理按钮忙碌态与完成后刷新。
+// runScrapeAction 发起一次刮削类 POST（刮削 / 指定 ID），统一处理按钮忙碌态与完成后刷新。
 function runScrapeAction(btn, path, body, okMsg, afterOk) {
   var idle = btn ? btn.innerHTML : '';
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span>刮削中…'; }
@@ -2028,10 +2070,7 @@ function handleAction(a, id, el, ev) {
       scrapeForFolder(el.getAttribute('data-fid'), el.getAttribute('data-name'), el);
       break;
     case 'files-scrape-selected':
-      batchScrapeSelected(false);
-      break;
-    case 'files-rescrape-selected':
-      batchScrapeSelected(true);
+      batchScrapeSelected();
       break;
     case 'files-refresh':
       loadFiles(state.files.stack[state.files.stack.length - 1].fid, true);
@@ -2173,7 +2212,7 @@ function handleAction(a, id, el, ev) {
       loadScrape();
       break;
     case 'scrape-run':
-      runScrapeAction(el, '/api/scrape/run', {}, '已开始刮削，完成后自动刷新');
+      runScrapeAction(el, '/api/scrape/run', { force: !!state.scrape.force }, state.scrape.force ? '已开始刮削（覆盖已有元数据），完成后自动刷新' : '已开始刮削（只补缺失），完成后自动刷新');
       break;
     case 'scrape-match-open':
       openScrapeMatch(el.getAttribute('data-key'));
@@ -2196,14 +2235,14 @@ function handleAction(a, id, el, ev) {
       renderApp();
       break;
     }
-    case 'scrape-refresh':
-      runScrapeAction(el, '/api/scrape/refresh', { key: el.getAttribute('data-key') }, '已开始重新刮削，完成后自动刷新');
+    case 'scrape-item':
+      runScrapeAction(el, '/api/scrape/refresh', { key: el.getAttribute('data-key'), force: !!state.scrape.force }, state.scrape.force ? '已开始刮削（覆盖已有元数据），完成后自动刷新' : '已开始刮削（只补缺失），完成后自动刷新');
       break;
     case 'scrape-match-save': {
       var mkey = el.getAttribute('data-key');
       var mid = parseInt((($('sm-id') || {}).value || '').trim(), 10);
       if (isNaN(mid) || mid < 0) { toast('请填写正确的 TMDB ID（纯数字，0 表示恢复自动匹配）', 'warn'); break; }
-      runScrapeAction(el, '/api/scrape/match', { key: mkey, tmdb_id: mid }, '已按指定 ID 重新刮削', closeModal);
+      runScrapeAction(el, '/api/scrape/match', { key: mkey, tmdb_id: mid }, '已按指定 ID 刮削', closeModal);
       break;
     }
     case 'scrape-cleanup': {
@@ -2309,6 +2348,9 @@ document.addEventListener('change', function (e) {
     state.settings.scrapeEnabled = t.checked;
   } else if (t.id === 'set-jellyfin-notify') {
     state.settings.jellyfinNotify = t.checked;
+  } else if (t.id === 'scrape-force') {
+    state.scrape.force = t.checked;
+    saveScrapeForce(t.checked);
   } else if (t.getAttribute && t.getAttribute('data-role') === 'rn-check') {
     state.rename.checked[t.getAttribute('data-fid')] = t.checked;
     updateRenameButton();
