@@ -502,6 +502,78 @@ impl Client {
                 QuarkError::Other("夸克未返回下载地址（可能文件被限制或需要会员）".into())
             })
     }
+    /// 查询夸克官方播放流转码档位（走播放通道而非下载通道，避开 /file/download 限速）
+    pub async fn play_streams(&self, fid: &str, resolutions: &str) -> QResult<Value> {
+        if fid.is_empty() {
+            return Err(QuarkError::Other("fid 为空".into()));
+        }
+        self.do_api(
+            Method::POST,
+            "/file/v2/play",
+            &[],
+            Some(json!({
+                "fid": fid,
+                "resolutions": resolutions,
+                "supports": "fmp4_av,m3u8,dolby_vision"
+            })),
+        )
+        .await
+    }
+
+    /// 带 Cookie 拉取播放流 m3u8 或分片（播放流域名强制校验 Cookie；UA 用实测通过的浏览器 UA）
+    pub async fn do_hls_cdn(
+        &self,
+        method: Method,
+        raw_url: &str,
+        range_hdr: Option<&str>,
+    ) -> QResult<reqwest::Response> {
+        const HLS_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+        let cookie = self.cookie();
+        if cookie.is_empty() {
+            return Err(QuarkError::NoCookie);
+        }
+        let mut url: url::Url = raw_url
+            .parse()
+            .map_err(|e| QuarkError::Other(format!("无效播放流 URL: {e}")))?;
+        for redirects in 0..=5 {
+            let mut req = self
+                .cdn
+                .request(method.clone(), url.clone())
+                .header("Cookie", &cookie)
+                .header("User-Agent", HLS_UA)
+                .header("Referer", "https://pan.quark.cn/")
+                .header("Accept-Encoding", "identity");
+            if let Some(r) = range_hdr {
+                if !r.is_empty() {
+                    req = req.header("Range", r);
+                }
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| QuarkError::Other(e.to_string()))?;
+            let st = resp.status().as_u16();
+            if matches!(st, 301 | 302 | 303 | 307 | 308) {
+                if redirects == 5 {
+                    return Err(QuarkError::Other("播放流重定向次数过多".into()));
+                }
+                if let Some(loc) = resp
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    url = url
+                        .join(loc)
+                        .map_err(|e| QuarkError::Other(format!("播放流重定向地址无效: {e}")))?;
+                    continue;
+                }
+            }
+            self.update_cookie(resp.headers());
+            return Ok(resp);
+        }
+        Err(QuarkError::Other("播放流重定向失败".into()))
+    }
+
     pub async fn rename(&self, fid: &str, new_name: &str) -> QResult<()> {
         if fid.is_empty() || new_name.is_empty() {
             return Err(QuarkError::Other("fid 或新名称为空".into()));

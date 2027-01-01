@@ -330,6 +330,16 @@ pub async fn handle_stream(State(state): State<Arc<AppState>>, req: Request<Body
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    if state.st.config().play_mode == "hls" {
+        if name.is_empty() {
+            name = fid.clone();
+        }
+        let clean_name = name.strip_suffix(".m3u8").unwrap_or(&name).to_string();
+        let base = state.ensure_base_url(&req);
+        let is_head = method == Method::HEAD;
+        return super::hls::serve_playlist(&state, base, &fid, &sig, &clean_name, &ua, is_head)
+            .await;
+    }
     let link = match fetch_link(&state, &fid, false).await {
         Ok(l) => l,
         Err(e) => return quark_err_plain(&e),

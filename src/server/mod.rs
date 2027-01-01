@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, RwLock, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
 mod api;
+mod hls;
 mod scrape_jobs;
 mod stream;
 
@@ -215,8 +216,19 @@ impl AppState {
     }
     pub fn stream_url(&self, base: &str, fid: &str, name: &str) -> String {
         let base = base.trim_end_matches('/');
+        let is_hls = self.st.config().play_mode == "hls";
         if name.is_empty() {
+            if is_hls {
+                return format!("{base}/s/{fid}/{}/index.m3u8", self.stream_sig(fid));
+            }
             return format!("{base}/s/{fid}/{}", self.stream_sig(fid));
+        }
+        if is_hls {
+            return format!(
+                "{base}/s/{fid}/{}/{}.m3u8",
+                self.stream_sig(fid),
+                percent_encode_name(name)
+            );
         }
         format!(
             "{base}/s/{fid}/{}/{}",
@@ -502,6 +514,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/{*path}", any(api::dispatch))
         .route("/s/{fid}", any(stream::handle_stream))
         .route("/s/{fid}/{*rest}", any(stream::handle_stream))
+        .route("/hls-r/{fid}/{sig}", any(hls::handle_segment))
         .with_state(state.clone())
         .layer(from_fn_with_state(state, wrap_mw))
 }

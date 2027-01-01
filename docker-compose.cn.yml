@@ -9,7 +9,7 @@ services:
         RUST_IMAGE: docker.m.daocloud.io/library/rust:1-alpine3.21
         RUNTIME_IMAGE: docker.m.daocloud.io/library/alpine:3.21
         CARGO_INDEX: "sparse+https://rsproxy.cn/index/"
-        VERSION: "0.1.39"
+        VERSION: "0.1.40"
     container_name: quarkstrm-rs
     user: "0:0"
     restart: unless-stopped

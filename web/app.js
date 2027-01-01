@@ -295,14 +295,14 @@ function pageOverview() {
   var c = state.config || {};
   var acct = c.account || null;
   var ok = c.cookie_set && acct && acct.ok;
-  var modeText = c.play_mode === 'redirect' ? '302 直连' : '服务端代理';
+  var modeText = c.play_mode === 'redirect' ? '302 直连' : (c.play_mode === 'hls' ? '转码 HLS' : '服务端代理');
   var h = [];
   h.push('<div class="page-head"><div><h1>概览</h1><p class="sub">夸克网盘 → STRM → Jellyfin，一条龙。</p></div>' +
     '<div class="head-actions"><button class="btn ghost" data-action="refresh-overview">' + icon('refresh') + '刷新</button></div></div>');
   h.push('<div class="grid-4">');
   h.push('<div class="stat"><div class="label">' + icon('film') + '媒体库</div><div class="value">' + (c.libraries ? c.libraries.length : 0) + '</div><div class="foot">个夸克文件夹已映射</div></div>');
   h.push('<div class="stat"><div class="label">' + icon('video') + 'STRM 文件</div><div class="value">' + (c.strm_count || 0) + '</div><div class="foot">Jellyfin 可扫描到的影片</div></div>');
-  h.push('<div class="stat"><div class="label">' + icon('shield') + '播放方式</div><div class="value sm">' + modeText + '</div><div class="foot">' + (c.play_mode === 'redirect' ? '由播放器直连夸克 CDN' : '经本机中转，无需 VIP') + '</div></div>');
+  h.push('<div class="stat"><div class="label">' + icon('shield') + '播放方式</div><div class="value sm">' + modeText + '</div><div class="foot">' + (c.play_mode === 'redirect' ? '由播放器直连夸克 CDN' : (c.play_mode === 'hls' ? '夸克官方转码流，绕过下载限速' : '经本机中转，无需 VIP')) + '</div></div>');
   h.push('<div class="stat"><div class="label">' + icon('key') + '夸克账号</div><div class="value sm">' + (ok ? esc(acct.nickname) : (c.cookie_set ? '登录可能已失效' : '未连接')) + '</div><div class="foot">' + (ok && acct.checked_at ? '检查于 ' + fmtTime(acct.checked_at) : '在「设置」中登录夸克') + '</div></div>');
   h.push('</div>');
 
@@ -1508,6 +1508,7 @@ function pageSettings() {
   h.push('<div class="field span-2"><label>播放方式</label><div class="radio-cards">' +
     '<label class="radio-card ' + (s.play_mode === 'proxy' ? 'on' : '') + '"><input type="radio" name="play_mode" value="proxy"' + (s.play_mode === 'proxy' ? ' checked' : '') + '><div><div class="t">服务端代理（推荐）</div><div class="d">QuarkStrm 从夸克取流再转发给 Jellyfin，不需要 VIP、兼容性最好；流量经过本机上下行，内置分块新连接加速。</div></div></label>' +
     '<label class="radio-card ' + (s.play_mode === 'redirect' ? 'on' : '') + '"><input type="radio" name="play_mode" value="redirect"' + (s.play_mode === 'redirect' ? ' checked' : '') + '><div><div class="t">302 直连</div><div class="d">服务端 302 重定向到夸克 CDN，由播放器直接取流，不占本机带宽；适合有夸克 SVIP 且播放器能跟随直链的客户端，CDN 校验 Cookie/UA 可能 403。</div></div></label>' +
+    '<label class="radio-card ' + (s.play_mode === 'hls' ? 'on' : '') + '"><input type="radio" name="play_mode" value="hls"' + (s.play_mode === 'hls' ? ' checked' : '') + '><div><div class="t">转码 HLS（绕开下载限速）</div><div class="d">走夸克官方在线播放通道 /file/v2/play 的转码流（优先 4K 档，H.264+AAC，经本机带 Cookie 代理播放列表与分片）。适合 /file/download 下载直链被夸克限速几十 KB/s 时在线看片；无需重新生成 STRM。注意为夸克服务端转码画质，非原始 H.265 原文件字节。可用 QSTRM_HLS_RESOLUTION 指定 4k/super/high/low 档位。</div></div></label>' +
     '</div></div>');
   h.push('<div class="field"><label>自动生成间隔（分钟，0 为关闭）</label><input class="input" id="set-interval" type="number" min="0" max="1440" value="' + esc(s.interval) + '"><div class="hint">后台定时重新生成已启用的媒体库，同步夸克里的新增/删除视频（只读网盘，不会改动夸克文件）；填 0 关闭，仍可随时手动点「生成STRM」。</div></div>');
   h.push('<div class="field"><label>Jellyfin 地址</label><input class="input" id="set-jellyfin-url" value="' + esc(s.jellyfinUrl) + '" placeholder="http://192.168.6.4:18096"><div class="hint">Jellyfin 服务端地址，需能从 QuarkStrm（或容器）访问。</div></div>');

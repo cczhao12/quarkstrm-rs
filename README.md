@@ -21,6 +21,7 @@
 - **夸克网盘 → STRM**：把绑定的夸克媒体库/子目录映射为本地 `.strm`，支持递归全量、子树增量、定时扫描（默认 30 分钟）与批量消失熔断保护（默认单库消失超阈值时保留旧文件并告警，可用强制模式覆盖）。
 - **服务端代理拉流（默认）**：rustls 纯 Rust TLS（无 OpenSSL 依赖）；先封闭探测文件大小，严格使用封闭 `Range` 分块。**v0.1.39 起默认 `QSTRM_STREAM_PARALLEL=3` 走真并发预取 + 有序流式下发**（多路并发拉取互不重叠的分块区间、按精确字节偏移排队，边下边发；32MiB 预读窗口背压、客户端断开立即停止全部上游连接、网络耗时与客户端背压分开计时、纯网络慢速/闲置看门狗、直链单飞换链与 120s 过期自动轮换、`Retry-After` 内置生效封顶 30s）。设为 `QSTRM_STREAM_PARALLEL=1` 可退回单路顺序自适应分块模式（初始 4MiB、范围 2–16MiB，同步修复了看门狗与计时口径）。详见下节「拉流加速与预读机制」。
 - **302 直连**：`play_mode=redirect` 时直接跳转夸克 CDN；播放记录按字节覆盖区间（区间合并后 `>=90%` 判完成）与空闲窗口合并，避免探测/分段请求刷出大量重复记录。
+- **转码 HLS（v0.1.40 新增，绕开下载通道限速）**：`play_mode=hls` 时不再调用 `/file/download` 下载接口，而是调夸克官方在线播放接口 `POST /1/clouddrive/file/v2/play` 获取转码播放流（默认优先 `4k` 档，可用 `QSTRM_HLS_RESOLUTION` 指定），由 QS 带 Cookie 代理拉取 m3u8 并把分片与 `URI="..."` 地址全部改写为 QS 本地签名代理地址（`/hls-r/{fid}/{sig}?u=...`，带域名白名单防 SSRF）。解决夸克对 `/file/download` 直链（`dl-pc` 节点）限速至几十~几百 KB/s、而官方 App 播放通道（`video-play` 节点）仍正常的场景；**无需重新生成 STRM**（切到 `hls` 后原 `/s/...` 路径直接返回 playlist，新生成/接口获取的 STRM 链接则以 `.m3u8` 结尾）。播放列表缓存 2 小时（`auth_key` 有效期 3 小时），分片上游返回 403/410/412 自动失效缓存供刷新。注意：非会员该接口返回的是**夸克服务端转码 HLS（H.264+AAC）**，非原始 H.265 原文件字节与原盘音轨；恢复 `proxy` 即可切回原画分块代理。
 - **网盘与媒体库管理**：扫码登录（实验）或粘贴 Cookie、Cookie 自动轮换持久化与保活、目录浏览（`level2` 二级目录探测缓存；一级目录直接放视频文件时显示「大小」列，二级及以上目录显示「文件数」列，统计各子文件夹内直接包含的文件个数、不含子文件夹，支持排序；v0.1.38 起改为**主列表秒开 + 后台限流小批渐进补齐**，不再因统计文件数阻塞首屏，详见下节「二级目录文件数性能与风控策略」）、重命名、批量删除、媒体库排序、概览与历史清除。QuarkStrm 本身不设登录密码，沿用原版的接口防护：所有 `/api/` 下非 `GET/HEAD/OPTIONS` 请求必须携带请求头 `X-Requested-With: quarkstrm`（否则 `403`），并写入安全响应头。
 - **智能批量重命名**：`剧名.S01E01.mp4` 计划预览、最多 80 个目录、单批 500 条上限、扩展名校验、重命名记录与按批次倒序撤销。
 - **TMDB 刮削（默认关闭）**：v0.1.37 起按 Jellyfin 官方 NFO / 本地图片规范重构，保持「**中文优先、英文兜底**」语言策略不变：
@@ -112,6 +113,7 @@ cargo build --release --locked
 | `QSTRM_STREAM_CHUNK_MB` | `16` | 单路模式（`QSTRM_STREAM_PARALLEL=1`）自适应分块上限（MiB，1–256） |
 | `QSTRM_STREAM_SLOW_LOG_KBPS` | `800` | 慢块日志阈值（KB/s），低于该速度打印「代理分块拉流」日志 |
 | `QSTRM_STREAM_LOG_ALL` | 关闭（`0`） | 设为 `1` 记录所有分块日志（默认只记慢块/中断/空块）。日志中 `speed_mbps` 字段历史命名未改，**数值单位实际为 MiB/s**，`elapsed_ms` 为纯网络读取耗时 |
+| `QSTRM_HLS_RESOLUTION` | `auto`（按 `4k > 2k > super > high > normal > low` 优先） | 仅 `play_mode=hls` 生效：指定转码档位（`4k` / `2k` / `super` / `high` / `normal` / `low`）；指定档位不存在时自动回退优先级列表 |
 
 如需在 NAS 的 `docker-compose.yml` 里微调（一般默认即可，不用加）：
 
@@ -130,7 +132,7 @@ cargo build --release --locked
 - **发布产物边界**：后续只构建并发布 Docker 镜像 `ghcr.io/cczhao12/quarkstrm-rs:{latest,<version>}`；**不构建/发布 Linux 和 Windows 独立二进制包，不打 `v*` 正式 tag，不发 GitHub Release**。
 - **触发镜像构建**：修改 `.github/workflows/docker-only.yml`（含默认 `version`）后 push 到 `main` 会自动触发；也可在 GitHub Actions 手动运行 `docker-only` 并填写 `version`。工作流开始时会自动取消 `build.yml` 触发的二进制构建任务，只推 `linux/amd64` 镜像 `:latest` 与 `:<version>`，构建与 GHCR manifest 拉取核验结果写入 `docker-report` 分支的 `DOCKER_REPORT.json`。
 - **`build.yml` 说明**：保留 `workflow_dispatch` 手动检查与 push `main`（忽略 `.github/workflows/**`、`docs/**`、`README.md`）触发，产物仅为 Actions artifact（不发 Release、不推 GHCR）。每次发版 push 都会同步修改 `docker-only.yml` 默认版本号，`docker-only` 启动后会自动取消同时触发的 `build.yml` 运行。
-- **NAS 更新**：在 NAS 项目目录执行 `docker compose pull && docker compose up -d`（仅更新 v0.1.39 拉流加速无需重新刮削，拉流即默认走 3 路并发；网页 UI 有更新时再在浏览器强制刷新 Ctrl+F5 加载新版静态资源）。
+- **NAS 更新**：在 NAS 项目目录执行 `docker compose pull && docker compose up -d`。若是为了使用 v0.1.40 的「转码 HLS」绕开下载限速，更新后在网页「设置」把播放方式改为「转码 HLS（绕开下载限速）」并保存（或在 API `PUT /api/config` 传 `play_mode: "hls"`），即可直接播放原有 STRM，无需重新刮削或重新生成 STRM；网页 UI 有更新时请浏览器强制刷新 Ctrl+F5 加载新版静态资源。
   - 升级后建议对媒体库执行一次「覆盖模式重新刮削」，一次性刷新旧的 TMM NFO、旧无根 NFO 和旧命名剧照；Jellyfin 端执行「扫描媒体库文件 / 刷新元数据」即可读取本地 NFO（Jellyfin 中本地 NFO 优先级高于远程 TMDB）。
   - 若前端行为未立即变化，确认浏览器强刷（Ctrl+F5）加载了新版 `app.js`（`index.html`/`app.js` 通过二进制内嵌）。
 

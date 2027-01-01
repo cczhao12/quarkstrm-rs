@@ -122,10 +122,10 @@ async fn put_config(state: &Arc<AppState>, req: Request<Body>) -> Response {
     }
     if let Some(v) = body.get("play_mode").and_then(Value::as_str) {
         let m = if v.is_empty() { "proxy" } else { v };
-        if m != "proxy" && m != "redirect" {
+        if m != "proxy" && m != "redirect" && m != "hls" {
             return err_json(
                 400,
-                "播放方式只能是 proxy（服务端代理）或 redirect（302 直连）",
+                "播放方式只能是 proxy（服务端代理）、redirect（302 直连）或 hls（转码 HLS）",
             );
         }
         next.play_mode = m.into();
