@@ -514,7 +514,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/{*path}", any(api::dispatch))
         .route("/s/{fid}", any(stream::handle_stream))
         .route("/s/{fid}/{*rest}", any(stream::handle_stream))
-        .route("/hls-r/{fid}/{sig}", any(hls::handle_segment))
+        .route("/hls-r/{fid}/{*rest}", any(hls::handle_segment))
         .with_state(state.clone())
         .layer(from_fn_with_state(state, wrap_mw))
 }

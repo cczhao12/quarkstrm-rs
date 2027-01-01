@@ -101,13 +101,14 @@ fn allowed_hls_url(raw: &str) -> bool {
     h == "quark.cn" || h.ends_with(".quark.cn")
 }
 
-fn seg_proxy_url(base: &str, fid: &str, sig: &str, target_url: &str) -> String {
+fn seg_proxy_url(base: &str, fid: &str, sig: &str, idx: usize, target_url: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect();
     format!(
-        "{}/hls-r/{}/{}?u={}",
+        "{}/hls-r/{}/{}/{}.ts?u={}",
         base.trim_end_matches('/'),
         fid,
         sig,
+        idx,
         encoded
     )
 }
@@ -136,6 +137,7 @@ pub fn rewrite_playlist(
 ) -> Result<String, String> {
     let base_url = url::Url::parse(m3u8_url).map_err(|e| format!("m3u8 地址无效: {e}"))?;
     let mut out = String::with_capacity(raw.len() * 2);
+    let mut item_idx: usize = 0;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -148,7 +150,8 @@ pub fn rewrite_playlist(
                     let end = start + end_rel;
                     let inner = &line[start..end];
                     if let Some(abs) = resolve_abs(&base_url, inner) {
-                        let proxy = seg_proxy_url(base, fid, sig, &abs);
+                        item_idx += 1;
+                        let proxy = seg_proxy_url(base, fid, sig, item_idx, &abs);
                         out.push_str(&line[..start]);
                         out.push_str(&proxy);
                         out.push_str(&line[end..]);
@@ -162,7 +165,8 @@ pub fn rewrite_playlist(
         } else {
             let abs = resolve_abs(&base_url, trimmed)
                 .ok_or_else(|| format!("无法解析分片地址: {trimmed}"))?;
-            out.push_str(&seg_proxy_url(base, fid, sig, &abs));
+            item_idx += 1;
+            out.push_str(&seg_proxy_url(base, fid, sig, item_idx, &abs));
             out.push('\n');
         }
     }
@@ -269,7 +273,8 @@ pub async fn serve_playlist(
 pub async fn handle_segment(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
     let raw_path = req.uri().path().to_string();
     let rest = raw_path.strip_prefix("/hls-r/").unwrap_or("");
-    let mut parts = rest.splitn(2, '/');
+    // 形如 {fid}/{sig}/1.ts（末尾 .ts 为兼容 ffmpeg allowed_segment_extensions 的虚拟后缀，后端只取前两段）
+    let mut parts = rest.split('/');
     let fid = percent_decode(parts.next().unwrap_or(""));
     let sig = percent_decode(parts.next().unwrap_or(""));
     if fid.is_empty() || sig.is_empty() || !state.valid_sig(&fid, &sig) {
@@ -389,7 +394,7 @@ mod tests {
             rewrite_playlist(raw, m3u8_url, "http://192.168.6.4:28090", "fid1", "sig1").unwrap();
         assert!(out.starts_with("#EXTM3U\n"));
         assert!(out.contains("#EXTINF:2.0,"));
-        assert!(out.contains("http://192.168.6.4:28090/hls-r/fid1/sig1?u="));
+        assert!(out.contains("http://192.168.6.4:28090/hls-r/fid1/sig1/2.ts?u="));
         assert!(out.contains(
             "https%3A%2F%2Fvideo-play-h-zb.drive.quark.cn%2Fv%2Fkey.bin%3Fa%3D1%26b%3D2"
         ));
