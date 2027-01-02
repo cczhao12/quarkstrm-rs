@@ -485,7 +485,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         req: Request<Body>,
         next: Next,
     ) -> Response {
-        let is_write = req.uri().path().starts_with("/api/")
+        let path = req.uri().path().to_string();
+        let is_api = path == "/api" || path.starts_with("/api/");
+        let is_write = path.starts_with("/api/")
             && !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
         if is_write
             && req
@@ -500,7 +502,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             ));
         }
         let _ = state;
-        with_security_headers(next.run(req).await)
+        let mut res = with_security_headers(next.run(req).await);
+        // API 响应禁止任何浏览器 / 代理缓存：多设备共用同一份 NAS 配置时每次都拿到最新值
+        if is_api {
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+        res
     }
 
     Router::new()
