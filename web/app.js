@@ -19,6 +19,7 @@ var ICONS = {
   shield: '<path d="M12 2.5 4 6v6c0 5 3.4 8.3 8 9.5 4.6-1.2 8-4.5 8-9.5V6z"/><path d="m9 12 2 2 4-4"/>',
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
+  back: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
   down: '<path d="M12 3v12M7 11l5 5 5-5M4 20h16"/>',
   pin: '<path d="M9.5 3h5l-1 6 2.5 2.5h-8L10.5 9z"/><path d="M12 11.5V21"/>',
   grip: '<circle cx="9" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.3" fill="currentColor" stroke="none"/>',
@@ -144,29 +145,32 @@ function copyText(text) {
 function defaultRename() {
   return { seq: 0, fid: '', folder_name: '', folder_path: '', series: '', season: '', plan: null, warning: '', loading: false, error: '', checked: {}, edits: {}, applied: null, applying: false, history: [] };
 }
-// 刮削「覆盖已有元数据（重新刮削）」勾选项：存浏览器本地，刮削页与网盘目录页的「刮削」共用。
-function loadScrapeForce() {
-  try { return localStorage.getItem('qs.scrape.force') === '1'; } catch (e) { return false; }
+// 界面偏好（刮削覆盖勾选、目录排序、刮削表列宽）统一保存在 NAS 端 config.json（scrape_force / file_sorts / scrape_colw），
+// 任何设备的浏览器进入后都用同一套设置，不再写浏览器 localStorage。
+function syncPrefsFromConfig() {
+  var c = state.config || {};
+  state.scrape.force = c.scrape_force === true;
+  state.files.sorts = (c.file_sorts && typeof c.file_sorts === 'object' && !Array.isArray(c.file_sorts)) ? c.file_sorts : {};
+  var w = c.scrape_colw;
+  state.scrape.colw = (Object.prototype.toString.call(w) === '[object Array]' && w.length === SCRAPE_DEFAULT_COLW.length) ? w.slice() : null;
 }
-function saveScrapeForce(v) {
-  try { localStorage.setItem('qs.scrape.force', v ? '1' : '0'); } catch (e) {}
-}
-// 网盘目录排序偏好按目录 fid 存 localStorage，刷新/重开页面后保持。
-function loadFileSorts() {
-  try {
-    var raw = localStorage.getItem('qs.files.sorts');
-    if (raw) {
-      var obj = JSON.parse(raw);
-      if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
-    }
-  } catch (e) {}
-  return {};
+// savePrefs 把界面偏好写回 NAS 配置（部分更新，不影响其它设置字段）。
+function savePrefs(patch) {
+  return api('PUT', '/api/config', patch).then(function (cfg) {
+    state.config = cfg;
+    syncPrefsFromConfig();
+    return cfg;
+  }).catch(function (err) {
+    toast('保存设置失败：' + err.message, 'err');
+    throw err;
+  });
 }
 function saveFileSorts() {
-  try { localStorage.setItem('qs.files.sorts', JSON.stringify((state.files && state.files.sorts) || {})); } catch (e) {}
+  if (state.config) state.config.file_sorts = state.files.sorts;
+  savePrefs({ file_sorts: (state.files && state.files.sorts) || {} }).catch(function () {});
 }
 function defaultFiles() {
-  return { loaded: false, loading: false, error: '', entries: [], selected: {}, renameOpen: false, sorts: loadFileSorts(), level2: false, batchBusy: '', batchDone: 0, batchTotal: 0, reqSeq: 0, countToken: 0, countsPendingFor: '', libCtx: null, stack: [{ fid: '0', name: '夸克网盘' }] };
+  return { loaded: false, loading: false, error: '', entries: [], selected: {}, renameOpen: false, sorts: {}, level2: false, batchBusy: '', batchDone: 0, batchTotal: 0, reqSeq: 0, countToken: 0, countsPendingFor: '', libCtx: null, stack: [{ fid: '0', name: '夸克网盘' }] };
 }
 var state = {
   status: null,
@@ -176,7 +180,7 @@ var state = {
   ctxMenu: null,
   picker: { open: false, loading: false, error: '', entries: [], trail: [{ fid: '0', name: '夸克网盘' }] },
   rename: defaultRename(),
-  scrape: { loaded: false, loading: false, running: false, enabled: false, keySet: false, proxy: '', items: [], error: '', timer: null, sort: { key: 'updated_at', dir: 'desc' }, expanded: {}, force: loadScrapeForce() },
+  scrape: { loaded: false, loading: false, running: false, enabled: false, keySet: false, proxy: '', items: [], error: '', timer: null, sort: { key: 'updated_at', dir: 'desc' }, expanded: {}, force: false, colw: null },
   settings: { base: '', strmDir: '', play_mode: 'proxy', interval: '30', cookieDraft: '', scrapeEnabled: false, scrapeProxy: '', jellyfinUrl: '', jellyfinKeyDraft: '', jellyfinNotify: false, snap: null },
   confirm: null,
   editLib: null,
@@ -197,6 +201,7 @@ function boot() {
 function enterApp() {
   api('GET', '/api/config').then(function (cfg) {
     state.config = cfg;
+    syncPrefsFromConfig();
     syncSettingsFromConfig();
     if (!location.hash || location.hash === '#/' || location.hash === '#') location.hash = '#/overview';
     applyRoute();
@@ -214,6 +219,7 @@ function enterApp() {
 function reloadConfig(render) {
   return api('GET', '/api/config').then(function (cfg) {
     state.config = cfg;
+    syncPrefsFromConfig();
     // 不在设置页时才用服务端配置回填设置表单，避免覆盖用户正在编辑但尚未保存的内容
     if (state.view !== 'settings') syncSettingsFromConfig();
     if (render !== false) renderApp();
@@ -246,6 +252,7 @@ function loadSettingsFresh() {
     state.settings.jellyfinKeyDraft = '';
     state.settings.scrapeKeyDraft = '';
     state.settings.cookieDraft = '';
+    syncPrefsFromConfig();
     syncSettingsFromConfig();
     renderApp();
   }).catch(function () {});
@@ -290,7 +297,7 @@ window.addEventListener('hashchange', function () {
     }
     if (state.files.renameOpen) loadRenameHistory();
   }
-  if (state.view === 'scrape') loadScrape();
+  if (state.view === 'scrape') { loadScrape(); reloadConfig(); }
   if (state.view === 'overview') reloadConfig();
   if (state.view === 'settings') loadSettingsFresh();
   renderApp();
@@ -801,18 +808,20 @@ function pageFiles() {
   var allChecked = list.length > 0 && list.every(function (e) { return sel[e.fid] !== undefined; });
   var h = [];
   var ctxName = (state.files.libCtx && state.files.libCtx.name) || '媒体库';
-  h.push('<div class="page-head"><div><h1>' + esc(ctxName) + '</h1><p class="sub">当前仅展示该媒体库文件夹内的内容（不含任何上级文件夹）。进入放有剧集视频的文件夹后，右上角会出现「智能重命名」；文件夹行可「生成STRM」（二级目录可在生成前先「刮削」）；二级目录勾选多项后可批量刮削、批量生成STRM 或批量删除，其他目录仅支持批量删除，右键有更多操作。</p></div></div>');
+  h.push('<div class="page-head"><div><h1>' + esc(ctxName) + '</h1><p class="sub">当前仅展示该媒体库文件夹内的内容（不含任何上级文件夹）。进入放有剧集视频的文件夹后，右上角会出现「智能重命名」；二级目录的文件夹行可「刮削」或「生成STRM」；二级目录勾选多项后可批量刮削、批量生成STRM 或批量删除，其他目录仅支持批量删除，右键有更多操作。</p></div></div>');
   h.push('<div class="card files-card">');
-  h.push('<div class="row between" style="margin-bottom:8px"><div class="crumb">' + f.stack.map(function (t, i) {
-    return (i ? '<span class="sep">/</span>' : '') + '<button class="' + (i === f.stack.length - 1 ? 'cur' : '') + '" data-action="files-crumb" data-idx="' + i + '">' + esc(t.name) + '</button>';
-  }).join('') + '</div><div class="row">' +
-    (!renameOpen && hasDirectVideo ? '<button class="btn primary sm" data-action="rename-open">' + icon('wand') + '智能重命名</button>' : '') +
-    (!renameOpen && selCount ? '<span class="hint">已选 ' + selCount + ' 项</span>' +
+  var selActions = (!renameOpen && selCount) ? ('<span class="hint">已选 ' + selCount + ' 项</span>' +
       (level2 ? '<button class="btn primary sm" data-action="files-scrape-selected" title="' + (state.scrape.force ? '已勾选「覆盖已有元数据」：批量刮削会覆盖式重新刮削' : '只补缺失的元数据；在「刮削」页可勾选「覆盖已有元数据」') + '"' + (f.batchBusy ? ' disabled' : '') + '>' + (f.batchBusy === 'scrape' ? '<span class="spin"></span>提交中…' : icon('scrape') + '批量刮削（' + selDirCount + '）') + '</button>' +
         '<button class="btn primary sm" data-action="files-gen-selected"' + (f.batchBusy ? ' disabled' : '') + '>' + (f.batchBusy === 'gen' ? '<span class="spin"></span>生成中 ' + Math.min((f.batchDone || 0) + 1, f.batchTotal || 1) + '/' + (f.batchTotal || 1) + '…' : icon('refresh') + '批量生成STRM（' + selDirCount + '）') + '</button>' : '') +
-      '<button class="btn danger sm" data-action="files-delete-selected"' + (f.batchBusy ? ' disabled' : '') + '>' + icon('trash') + '删除所选（' + selCount + '）</button>' : '') +
-    '<button class="btn ghost sm" data-action="files-refresh" title="刷新当前目录（重新读取文件列表与文件数）">' + icon('refresh') + '刷新</button>' +
-    '</div></div>');
+      '<button class="btn danger sm" data-action="files-delete-selected"' + (f.batchBusy ? ' disabled' : '') + '>' + icon('trash') + '删除所选（' + selCount + '）</button>') : '';
+  var renameBtn = (!renameOpen && hasDirectVideo) ? '<button class="btn primary sm" data-action="rename-open">' + icon('wand') + '智能重命名</button>' : '';
+  // 一级目录（直接放视频文件）：多选后的「删除所选」放在「智能重命名」前面；二级及其他目录保持「智能重命名」在左。
+  var actionsHtml = (isLevel1 ? selActions + renameBtn : renameBtn + selActions) +
+    '<button class="btn ghost sm" data-action="files-back" title="返回上一级目录">' + icon('back') + '返回</button>' +
+    '<button class="btn ghost sm" data-action="files-refresh" title="刷新当前目录（重新读取文件列表与文件数）">' + icon('refresh') + '刷新</button>';
+  h.push('<div class="row between" style="margin-bottom:8px"><div class="crumb">' + f.stack.map(function (t, i) {
+    return (i ? '<span class="sep">/</span>' : '') + '<button class="' + (i === f.stack.length - 1 ? 'cur' : '') + '" data-action="files-crumb" data-idx="' + i + '">' + esc(t.name) + '</button>';
+  }).join('') + '</div><div class="row">' + actionsHtml + '</div></div>');
   if (renameOpen) {
     h.push('</div>');
     h.push(renamePanelHtml());
@@ -834,11 +843,8 @@ function pageFiles() {
       var metricHtml = isLevel1 ? (e.dir ? '—' : fmtSize(e.size)) : (e.dir && e.file_count != null ? String(e.file_count) : (e.dir && pendingFc ? '…' : '—'));
       h.push('<tr data-row="1"' + rowAttrs + '><td><input type="checkbox" class="file-check" data-fid="' + esc(e.fid) + '" data-name="' + esc(e.name) + '" data-dir="' + (e.dir ? '1' : '0') + '"' + (sel[e.fid] !== undefined ? ' checked' : '') + (f.batchBusy ? ' disabled' : '') + '></td><td><div class="t-name ' + (e.dir ? 'dir' : '') + '">' + icon(ic) + nameHtml + '</div></td><td class="nowrap muted small"' + (e.dir && !isLevel1 ? ' data-fc-fid="' + esc(e.fid) + '"' : '') + '>' + metricHtml + '</td><td class="nowrap muted small">' + fmtTime(e.updated_at) + '</td><td><div class="t-actions">');
       if (e.dir) {
-        if (!level2) {
-          h.push('<button class="btn ghost sm" data-action="lib-from-dir"' + rowAttrs + '>' + icon('film') + '设为媒体库</button>');
-          h.push('<button class="btn ghost sm" data-action="gen-strm-row"' + rowAttrs + '>' + icon('refresh') + '生成STRM</button>');
-        } else {
-          // 只有二级目录（子文件夹直接装着视频）才提供「刮削」：手动刮削该目录对应的本地 STRM
+        // 只有二级目录（子文件夹直接装着视频）的文件夹行才提供「刮削」「生成STRM」；其它层级不显示任何生成/设为媒体库按钮
+        if (level2) {
           h.push('<button class="btn primary sm" data-action="scrape-row"' + rowAttrs + '>' + icon('scrape') + '刮削</button>');
           h.push('<button class="btn primary sm" data-action="gen-strm-row"' + rowAttrs + '>' + icon('refresh') + '生成STRM</button>');
         }
@@ -992,10 +998,8 @@ function renderCtxMenu() {
     items.push(['ctx-open', '打开', 'folder']);
     if (state.files && state.files.level2) {
       items.push(['scrape-row', '刮削', 'scrape']);
-    } else {
-      items.push(['lib-from-dir', '设为媒体库', 'film']);
+      items.push(['gen-strm-row', '生成STRM', 'refresh']);
     }
-    items.push(['gen-strm-row', '生成STRM', 'refresh']);
   } else if (c.video === '1') {
     items.push(['copy-stream', '复制播放链接', 'link']);
   }
@@ -1299,16 +1303,11 @@ function loadRenameHistory() {
 // ---------------- 刮削 ----------------
 var SCRAPE_DEFAULT_COLW = [230, 64, 250, 100, 120, 86, 300];
 function scrapeColWidths() {
-  try {
-    var raw = localStorage.getItem('qs.scrape.colw');
-    if (raw) {
-      var w = JSON.parse(raw);
-      if (Object.prototype.toString.call(w) === '[object Array]' && w.length === SCRAPE_DEFAULT_COLW.length) {
-        var ok = w.every(function (x) { return typeof x === 'number' && isFinite(x) && x >= 40 && x <= 900; });
-        if (ok) return w.slice();
-      }
-    }
-  } catch (e) {}
+  var w = state.scrape && state.scrape.colw;
+  if (Object.prototype.toString.call(w) === '[object Array]' && w.length === SCRAPE_DEFAULT_COLW.length) {
+    var ok = w.every(function (x) { return typeof x === 'number' && isFinite(x) && x >= 40 && x <= 900; });
+    if (ok) return w.slice();
+  }
   return SCRAPE_DEFAULT_COLW.slice();
 }
 function scrapeCompare(a, b, key) {
@@ -1856,7 +1855,7 @@ document.addEventListener('dragend', function () {
 });
 
 // ---------------- 事件 ----------------
-// 刮削结果表格列宽拖拽（列宽保存在 localStorage，刷新后保持）
+// 刮削结果表格列宽拖拽（列宽保存在 NAS 端配置 scrape_colw，所有设备共用）
 var colResize = null;
 var suppressClick = false;
 document.addEventListener('mousedown', function (e) {
@@ -1892,7 +1891,7 @@ document.addEventListener('mouseup', function () {
   var live = colResize.live;
   if (live) {
     state.scrape.colw = live.slice();
-    try { localStorage.setItem('qs.scrape.colw', JSON.stringify(live)); } catch (err) {}
+    savePrefs({ scrape_colw: live.slice() }).catch(function () {});
   }
   colResize = null;
   document.body.classList.remove('col-resizing');
@@ -2078,17 +2077,16 @@ function handleAction(a, id, el, ev) {
     case 'files-dir':
       enterDir(el.getAttribute('data-fid'), el.getAttribute('data-name'));
       break;
-    case 'lib-from-dir': {
-      var lfid = el.getAttribute('data-fid');
-      var lname = el.getAttribute('data-name');
-      var stack2 = state.files.stack.slice();
-      var lpath = filesPathOf(stack2) + '/' + lname;
-      var ltrail = stack2.slice(1).map(function (t) { return { fid: t.fid, name: t.name }; });
-      ltrail.push({ fid: lfid, name: lname });
-      api('POST', '/api/libraries', { fid: lfid, path: lpath, trail: ltrail }).then(function (lib2) {
-        toast('已添加媒体库「' + lib2.name + '」，去「媒体库」点「生成STRM」生成 STRM', 'ok');
-        reloadConfig();
-      }).catch(function (err) { toast(err.message, 'err'); });
+    case 'files-back': {
+      resetRenamePanelState();
+      if (state.files.stack.length > 1) {
+        state.files.stack.pop();
+        state.files.entries = [];
+        loadFiles(state.files.stack[state.files.stack.length - 1].fid);
+      } else {
+        // 已在媒体库根目录：返回媒体库列表
+        location.hash = '#/libraries';
+      }
       break;
     }
     case 'copy-stream':
@@ -2341,7 +2339,7 @@ document.addEventListener('change', function (e) {
     state.settings.jellyfinNotify = t.checked;
   } else if (t.id === 'scrape-force') {
     state.scrape.force = t.checked;
-    saveScrapeForce(t.checked);
+    savePrefs({ scrape_force: t.checked }).then(function () { if (state.view === 'scrape') renderApp(); }).catch(function () {});
   } else if (t.getAttribute && t.getAttribute('data-role') === 'rn-check') {
     state.rename.checked[t.getAttribute('data-fid')] = t.checked;
     updateRenameButton();

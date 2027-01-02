@@ -96,6 +96,14 @@ pub struct AccountInfo {
     pub checked_at: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FileSortPref {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub dir: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default, skip_serializing_if = "is_empty_str")]
@@ -126,6 +134,13 @@ pub struct Config {
     pub jellyfin_api_key: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub jellyfin_notify: bool,
+    // ---- 界面偏好（统一存在 NAS 端，所有设备的浏览器共用同一套）----
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrape_force: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub file_sorts: HashMap<String, FileSortPref>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scrape_colw: Vec<u32>,
 }
 fn default_scan_interval() -> i64 {
     30
@@ -147,6 +162,9 @@ impl Default for Config {
             jellyfin_url: String::new(),
             jellyfin_api_key: String::new(),
             jellyfin_notify: false,
+            scrape_force: false,
+            file_sorts: HashMap::new(),
+            scrape_colw: Vec::new(),
         }
     }
 }

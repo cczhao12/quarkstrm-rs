@@ -6,7 +6,7 @@ on:
       version:
         description: "镜像标签版本（同时推 latest）"
         type: string
-        default: "0.2.0"
+        default: "0.2.1"
   push:
     branches: ["main"]
     paths:
@@ -51,7 +51,7 @@ jobs:
       - name: 计算版本与镜像名
         shell: bash
         run: |
-          if [ -n "${{ inputs.version }}" ]; then V="${{ inputs.version }}"; else V="0.2.0"; fi
+          if [ -n "${{ inputs.version }}" ]; then V="${{ inputs.version }}"; else V="0.2.1"; fi
           echo "VERSION=$V" >> "$GITHUB_ENV"
           echo "IMAGE=ghcr.io/cczhao12/quarkstrm-rs" >> "$GITHUB_ENV"
       - name: 登录 GHCR
@@ -87,7 +87,7 @@ jobs:
               r = urllib.request.Request('https://ghcr.io/token?scope=repository:cczhao12/quarkstrm-rs:pull')
               with urllib.request.urlopen(r, timeout=20) as resp:
                   tok = json.load(resp)['token']
-              for tag in ('latest', os.environ.get('VERSION', '0.2.0')):
+              for tag in ('latest', os.environ.get('VERSION', '0.2.1')):
                   mr = urllib.request.Request(f'https://ghcr.io/v2/cczhao12/quarkstrm-rs/manifests/{tag}', headers={'Authorization': f'Bearer {tok}', 'Accept': 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'})
                   try:
                       with urllib.request.urlopen(mr, timeout=20) as mr_resp:

@@ -95,6 +95,9 @@ pub fn build_config(state: &AppState) -> Value {
         "jellyfin_url": cfg.jellyfin_url,
         "jellyfin_key_set": !cfg.jellyfin_api_key.trim().is_empty(),
         "jellyfin_notify": cfg.jellyfin_notify,
+        "scrape_force": cfg.scrape_force,
+        "file_sorts": cfg.file_sorts,
+        "scrape_colw": cfg.scrape_colw,
     })
 }
 
@@ -190,6 +193,42 @@ async fn put_config(state: &Arc<AppState>, req: Request<Body>) -> Response {
     {
         next.jellyfin_api_key.clear();
         next.jellyfin_notify = false;
+    }
+    if let Some(b) = body.get("scrape_force").and_then(Value::as_bool) {
+        next.scrape_force = b;
+    }
+    if let Some(m) = body.get("file_sorts").and_then(Value::as_object) {
+        let mut sorts: std::collections::HashMap<String, crate::store::FileSortPref> =
+            std::collections::HashMap::new();
+        for (k, v) in m.iter().take(1000) {
+            let key = v.get("key").and_then(Value::as_str).unwrap_or("");
+            if !matches!(key, "name" | "updated_at" | "size" | "file_count") {
+                continue;
+            }
+            let dir = match v.get("dir").and_then(Value::as_str) {
+                Some("desc") => "desc",
+                _ => "asc",
+            };
+            sorts.insert(
+                k.clone(),
+                crate::store::FileSortPref {
+                    key: key.to_string(),
+                    dir: dir.to_string(),
+                },
+            );
+        }
+        next.file_sorts = sorts;
+    }
+    if let Some(arr) = body.get("scrape_colw").and_then(Value::as_array) {
+        let mut w: Vec<u32> = Vec::new();
+        for x in arr.iter().take(32) {
+            if let Some(n) = x.as_u64() {
+                if (24..=2000).contains(&n) {
+                    w.push(n as u32);
+                }
+            }
+        }
+        next.scrape_colw = w;
     }
     if let Some(d) = new_strm_dir {
         if let Err(e) = state.st.set_strm_dir(&d) {
