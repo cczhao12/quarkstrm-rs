@@ -6,8 +6,6 @@ use crate::strm::Lister;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1217,10 +1215,6 @@ async fn find_movie_files<L: Lister + ?Sized>(l: &L, fid: &str) -> Vec<String> {
     }
     files
 }
-fn _unused_fut() -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    Box::pin(async {})
-}
-
 // 本地输出目录按 STRM 目录映射：top 为库本地子目录名（由调用方传入 lib.local_subdir）
 async fn write_nfo(
     out_root: &std::path::Path,

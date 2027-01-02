@@ -599,7 +599,7 @@ function enterLibraryFolder(id) {
   else renderApp();
 }
 
-// ---------------- 网盘 ----------------
+// ---------------- 媒体库目录浏览 ----------------
 // sortedFilesEntries 返回按当前排序规则排好的副本：目录始终在前；名称按中文/数字自然序，日期、大小与文件数按数值。
 function sortedFilesEntries(f, fid) {
   var arr = (f.entries || []).slice();
@@ -722,7 +722,7 @@ function genStrmSelected() {
     return reloadConfig();
   });
 }
-// scrapeForFolder 手动刮削某个网盘文件夹对应的本地 STRM 目录（需先「生成STRM」或已设为媒体库）。
+// scrapeForFolder 手动刮削某个夸克文件夹对应的本地 STRM 目录（需先「生成STRM」或已设为媒体库）。
 function scrapeForFolder(fid, name, btn) {
   var owner = ownerLibrary();
   var libs = (state.config && state.config.libraries) || [];
@@ -1080,7 +1080,7 @@ function resetRenamePanelState() {
   }
 }
 
-// ---------------- 智能重命名（嵌在网盘目录内） ----------------
+// ---------------- 智能重命名（嵌在媒体库目录内） ----------------
 function renamePanelHtml() {
   var r = state.rename;
   var h = [];
@@ -1792,13 +1792,13 @@ function clearDragMarks() {
 function libDragRow(ev) {
   var t = ev.target;
   if (!t || !t.closest) return null;
-  return t.closest('.lib-row[data-lib-id],.lib-card[data-lib-id]');
+  return t.closest('.lib-row[data-lib-id]');
 }
 document.addEventListener('dragstart', function (ev) {
   var h = ev.target && ev.target.closest ? ev.target.closest('[data-drag-lib]') : null;
   if (!h) return;
   state.dragLibId = h.getAttribute('data-drag-lib');
-  var row = h.closest('.lib-row[data-lib-id],.lib-card[data-lib-id]');
+  var row = h.closest('.lib-row[data-lib-id]');
   if (row) row.classList.add('dragging');
   document.body.classList.add('lib-dragging');
   if (ev.dataTransfer) {
@@ -1917,7 +1917,7 @@ document.addEventListener('click', function (e) {
   handleAction(a, id, el, e);
 });
 
-// enterDir 进入网盘子目录（行内点击与右键菜单共用）。
+// enterDir 进入当前目录的子目录（行内点击与右键菜单共用）。
 function enterDir(fid, name) {
   resetRenamePanelState();
   state.files.stack.push({ fid: fid, name: name });
@@ -1951,9 +1951,6 @@ function handleAction(a, id, el, ev) {
       break;
     case 'copy-strm-dir':
       copyText((state.config && state.config.strm_dir) || '');
-      break;
-    case 'scan-lib':
-      scanOne(id, el);
       break;
     case 'scan-lib-force': {
       var libF = findLib(function (l) { return l.id === id; });
@@ -1989,7 +1986,6 @@ function handleAction(a, id, el, ev) {
       pickerChoose();
       break;
     case 'modal-close':
-    case 'confirm-cancel':
       closeModal();
       break;
     case 'modal-mask':
@@ -2052,7 +2048,6 @@ function handleAction(a, id, el, ev) {
     case 'gen-strm-row':
       genStrmForFolder(el.getAttribute('data-fid'), el.getAttribute('data-name'), el);
       break;
-    case 'gen-strm-selected':
     case 'files-gen-selected':
       genStrmSelected();
       break;

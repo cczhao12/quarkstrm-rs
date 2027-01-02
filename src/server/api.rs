@@ -1713,5 +1713,3 @@ async fn rename_undo(state: &Arc<AppState>, req: Request<Body>) -> Response {
         )
     }
 }
-
-pub fn _unused(_: QuarkError) {}

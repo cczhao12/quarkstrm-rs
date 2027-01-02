@@ -159,9 +159,6 @@ impl AppState {
     pub fn quark(&self) -> Arc<Client> {
         self.q.read().unwrap().clone()
     }
-    pub fn replace_quark(&self, q: Arc<Client>) {
-        *self.q.write().unwrap() = q;
-    }
 
     pub async fn save_cookie(&self, raw: &str) -> Result<crate::quark::Account, String> {
         let norm = crate::quark::normalize_cookie(raw);

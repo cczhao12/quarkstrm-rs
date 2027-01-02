@@ -164,9 +164,6 @@ impl Tmdb {
         .await
         .map(ensure_external_tmdb_id)
     }
-    pub async fn season_details(&self, id: i64, season: i32) -> Result<Value> {
-        self.season_details_in(id, season, "zh-CN").await
-    }
     pub async fn season_details_in(&self, id: i64, season: i32, lang: &str) -> Result<Value> {
         self.get_json(&format!("/tv/{id}/season/{season}"), &[], lang)
             .await
@@ -186,9 +183,6 @@ impl Tmdb {
             "zh-CN",
         )
         .await
-    }
-    pub async fn movie_details(&self, id: i64) -> Result<Value> {
-        self.movie_details_in(id, "zh-CN").await
     }
     pub async fn movie_details_in(&self, id: i64, lang: &str) -> Result<Value> {
         self.get_json(
