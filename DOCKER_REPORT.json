@@ -1,0 +1,15 @@
+{
+  "image_only_report": true,
+  "docker_build_outcome": "success",
+  "digest": "sha256:9649e2b439dcd05f20cdf0717c429cc8547f88d015adf5dbf69e737d22e25357",
+  "tags": {
+    "latest": {
+      "http": 200,
+      "body_head": "{\n  \"schemaVersion\": 2,\n  \"mediaType\": \"application/vnd.oci.image.index.v1+json\",\n  \"manifests\": [\n    {\n      \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\",\n      \"digest\": \"sha256:ef37f6809c873ff466c6bc899bff900af2514850a9710f7b8e452440fe9b1063\",\n      \"size\": 1051,\n      \"platform\": {"
+    },
+    "0.3.0": {
+      "http": 200,
+      "body_head": "{\n  \"schemaVersion\": 2,\n  \"mediaType\": \"application/vnd.oci.image.index.v1+json\",\n  \"manifests\": [\n    {\n      \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\",\n      \"digest\": \"sha256:ef37f6809c873ff466c6bc899bff900af2514850a9710f7b8e452440fe9b1063\",\n      \"size\": 1051,\n      \"platform\": {"
+    }
+  }
+}
